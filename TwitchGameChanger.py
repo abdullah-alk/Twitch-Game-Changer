@@ -203,7 +203,7 @@ class AutoUpdater:
                 data = json.load(f)
                 last_check = data.get('last_check', 0)
                 # Check every 24 hours
-                return (time.time() - last_check) > 86400
+                return (time.time() - last_check) > 60
         except:
             return True
     
