@@ -2,7 +2,7 @@
 
 **Automatically update your Twitch stream category to the game you're playing. No more "Forgot to change my category" moments!**
 
-Twitch Game Changer is a lightweight, smart desktop application for Windows that scans your PC for installed games, monitors your active processes, and instantly updates your Twitch category when you launch a game. When you close it, it intelligently switches you back to "Just Chatting."
+Twitch Game Changer is a smart application for Windows that scans your PC for installed games, monitors your active processes, and instantly updates your Twitch category when you launch a game. When you close it, it intelligently switches you back to "Just Chatting."
 
 **[Instagram For Feedback!](https://www.instagram.com/m84t1/)**
 
