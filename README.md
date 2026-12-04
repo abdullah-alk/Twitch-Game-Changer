@@ -1,6 +1,6 @@
 # Twitch Game Changer
 
-**[Vibe Coded bud the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.**
+**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.**
 No more "you're still in Just Chatting" messages in chat.
 
 ![Library](images/library.png)
