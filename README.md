@@ -1,60 +1,146 @@
 # Twitch Game Changer
 
-**Automatically update your Twitch stream category to the game you're playing. No more "Forgot to change my category" moments!**
+**Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.**
+No more "you're still in Just Chatting" messages in chat.
 
-Twitch Game Changer is a smart application for Windows that scans your PC for installed games, monitors your active processes, and instantly updates your Twitch category when you launch a game. When you close it, it intelligently switches you back to "Just Chatting."
+![Library](images/library.png)
 
-**[Instagram For Feedback!](https://www.instagram.com/m84t1/)**
+Twitch Game Changer is a small Windows app that sits in your tray:
+
+- It finds the games installed on your PC.
+- It notices when one of them starts.
+- It sets your Twitch category to that game.
+
+It's built to run all day while you stream, using almost no CPU or memory.
+
+**[Download the latest version](https://github.com/abdullah-alk/Twitch-Game-Changer/releases/latest)** · **[Send feedback on Instagram](https://www.instagram.com/m84t1/)**
 
 ---
 
-##  Key Features
+## Features
 
-* **Multi-Platform Scanning:** Automatically detects games from all major launchers:
-    * Steam
-    * Epic Games
-    * GOG
-    * Riot Games
-    * Battle.net
-    * Xbox
-* **Smart Category Matching:** Uses the Twitch API to find the *exact* category for your game. If no game is running, it defaults to **"Just Chatting."** If a game is detected but not listed on Twitch, it falls back to **"Games + Demos."**
-* **Full Game Library Management:**
-    * Search your library by name.
-    * Filter by platform (e.g., show only Steam games).
-    * Exclude games (like "wallpaper.exe" or test clients) you don't want to track.
-    * A dedicated "Excluded Games" manager to restore games you've removed.
+- **Automatic category switching.** Start a game and your category changes. Close it and you go back to *Just Chatting* (you can turn that off). If you switch between two games, it follows the one you're playing.
+- **Finds your games on every major launcher:** Steam, Epic Games, GOG, Battle.net, Riot Games, Xbox (PC Game Pass), EA app and Ubisoft Connect.
+  - Games in custom install folders are found too.
+  - A game installed on several launchers shows up once.
+  - Anything else can be added in two clicks.
+- **Reliable detection:**
+  - Any game process started from a game's install folder counts as that game.
+  - Launchers, crash reporters and anti-cheat programs are ignored.
+  - More than 50 popular games (VALORANT, CS2, LoL, Fortnite, Apex and more) are recognised even if they were never scanned.
+- **The right Twitch category.** Exact names come first, then the best match. *Games + Demos* is the fallback for games Twitch doesn't list.
+- **Your library, your way:**
+  - Switch between a **list with game icons** and a **grid with cover banners**.
+  - Search, filter by platform, and hide games with one click (with **Undo**).
+- **Easy and safe Twitch sign-in.** See [Privacy & safety](#privacy--safety).
+- **Made for streaming:**
+  - Notifications are silent, so nothing goes "ding" on stream.
+  - The app can start with Windows and lives in the tray.
+  - It updates itself when a new version is out.
+- **Lightweight:** no extra runtimes or packages, and about 0.3% of one CPU core while in the tray.
 
-##  Installation
+## Install
 
-### From Release
+1. Download **`TwitchGameChangerInstaller.exe`** from the [Releases page](https://github.com/abdullah-alk/Twitch-Game-Changer/releases/latest).
+2. Run it. No admin rights are needed.
+3. Leave **"Start automatically with Windows"** ticked if you want it ready every time you stream.
 
-1.  Go to the **[Releases Page](https://github.com/abdullah-alk/Twitch-Game-Changer/releases)**.
-2.  Download the latest `TwitchGameChanger_vX.X.X.exe`.
-3.  run The Installer and Enjoy The App.
+> **"Windows protected your PC"?** The app isn't code-signed yet, so Windows shows this for new downloads. Click **More info → Run anyway**.
+>
+> To check that the file really came from this repository:
+> `gh attestation verify TwitchGameChangerInstaller.exe --repo abdullah-alk/Twitch-Game-Changer`
 
+**Updating from 1.x:** just run the new installer. Your games and settings are kept. You may have to connect Twitch once more.
 
-## 💡 How to Use
+## How to use
 
-* Step 1: Click on Release Page on the installation.
-  
-  ![](images/step1.png)
+On first launch the app scans your PC for games. A **Get started** card then walks you through three steps:
 
-* Step 2: Download The Lastest version on the Release Page.
-  
-  ![](images/step2.png)
+1. **Connect Twitch.**
+   - Click **Connect**. Twitch opens in your browser with your code already filled in.
+   - Check that it matches the code in the app, then click **Activate** and **Authorize**.
+   - The app notices by itself and comes back to the front.
 
-* Step 3: After installing the app, Click on the twitch icon to add your account.
-  
- ![](images/step3.png)
+   ![Twitch](images/twitch.png)
 
-* Step 4: Add your twitch username, then check the box and click authorize.
-  
- ![](images/step4.png)
+2. **Find your games.** This happens on first launch. Click **Scan for games** any time you install something new.
+3. **Turn on game detection.** It's the switch at the bottom left, and it's on by default.
 
-* Step 5: Click on scan to reveal all the games in your pc.
-  
-  ![App Screenshot](images/step5.png)
+That's it. Start a game and the *Now playing* card shows it, along with the category your channel is set to.
 
-* Step 6: Enjoy the app, if the game isn't from a famous platform other than EA, add the game manually and make sure the monitor is active.
-  
- ![App Screenshot](images/step6.png)
+**Grid view:** click the grid button next to the search box to see every game as a cover banner.
+
+![Grid](images/grid.png)
+
+**Tips**
+- **A game wasn't found?** Click **Add game** and pick its install folder. Anything launched from that folder counts as that game.
+- **Hide something that isn't a game:** hover over it and click the eye icon. You can bring it back from **Hidden games**.
+- **Closing the window keeps the app running in the tray.** Right-click the tray icon to quit or to turn detection on and off.
+- **Settings** (Twitch tab):
+  - Turn off *"Switch to Just Chatting when I close a game"* to keep the last game's category.
+  - Turn notifications on or off.
+
+## Privacy & safety
+
+- **You sign in on twitch.tv.** The app uses Twitch's device sign-in, the flow Twitch recommends for desktop apps. Your password never touches the app, and no secret key is built into it.
+- **One permission only:** *Manage your broadcast* (`channel:manage:broadcast`). The app uses it only to change your category.
+- **Tokens are checked.** Before saving a sign-in, the app confirms with Twitch that the token was made for this app with only that permission. The app checks again every hour.
+- **Stored encrypted.** The sign-in is encrypted with Windows DPAPI, which ties it to your Windows account and this app. It's only ever sent to Twitch, and only over HTTPS.
+- **Disconnect any time.** Disconnecting also cancels the sign-in on Twitch's side.
+- **No tracking or telemetry.** The app only talks to:
+  - Twitch, to set your category.
+  - GitHub, to check for updates.
+  - Steam's and Twitch's image servers, for game covers.
+- **Your data stays on your PC** in `%APPDATA%\TwitchGameChanger`. The uninstaller asks whether to delete it.
+
+## Build it yourself
+
+Everything you need is free.
+
+1. Install **Python 3.11+**, ticking "Add Python to PATH".
+2. Open a terminal in this folder and install PyInstaller:
+
+   ```
+   pip install pyinstaller
+   ```
+
+3. Build the app. The result is at `dist\TwitchGameChanger\TwitchGameChanger.exe`.
+
+   ```
+   pyinstaller TwitchGameChanger.spec
+   ```
+
+4. Open `installer.iss` in **[Inno Setup](https://jrsoftware.org/isinfo.php)** and click **Build → Compile**. The installer is created at `Output\TwitchGameChangerInstaller.exe`.
+
+Or let GitHub do it: push a tag that matches `APP_VERSION`, such as `v2.0.1`. The workflow in `.github/workflows/release.yml` then builds the installer and publishes the release.
+
+**Project layout**
+
+| File | What it is |
+|---|---|
+| `TwitchGameChanger.py` | The whole app: scanner, game monitor, Twitch, tray and UI. Standard library only. |
+| `icons.py` | Built-in UI icons as small PNGs, generated by `tools/build_icons.py`. |
+| `TwitchGameChanger.spec` | PyInstaller build settings. |
+| `installer.iss` | Inno Setup installer script. |
+| `tools/test_scan.py`, `tools/test_twitch.py` | Tests with fake launchers and a fake Twitch API. Run them with `python tools/test_scan.py`. |
+
+## FAQ
+
+**Does it work with OBS or Streamlabs?**
+Yes. It changes the category on Twitch itself, so it works whatever you stream with.
+
+**Does it slow down my games?**
+No. Each check only looks at newly started processes and takes almost no time. Animations pause while the app is in the tray.
+
+**My game shows the wrong category.**
+Hide it and add it again with **Add game**, using the exact name Twitch uses for that game.
+
+**Is it open source?**
+Yes, under the [MIT License](LICENSE).
+
+## Credits
+
+- UI icons: [Lucide](https://lucide.dev) (ISC License).
+- Platform logos: [Simple Icons](https://simpleicons.org) (CC0 1.0).
+- Platform names and logos belong to their owners and are only used to show where a game is installed.
+- Made by **M84T1**. Feedback is welcome on [Instagram](https://www.instagram.com/m84t1/).
