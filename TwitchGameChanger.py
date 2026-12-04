@@ -1,2723 +1,4038 @@
-import os
-import json
-import winreg
-import subprocess
-from pathlib import Path
-from typing import List, Set
-import tkinter as tk
-from tkinter import ttk, messagebox
-import threading
-import socket
-import time
-import sys
-import gc
+"""
+Twitch Game Changer 2.0
+Automatically switches your Twitch category to the game you're playing.
+
+v2 is pure Python standard library (no requests / psutil / pystray / Pillow /
+cryptography), so the app is smaller, starts faster and uses less RAM and CPU
+while it sits in the tray all day.
+"""
 import base64
-import hashlib
+import ctypes
+import json
+import math
+import os
+import queue
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import zlib
+from pathlib import Path
 
-# Try to import PIL for rounded corners
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog
+
 try:
-    from PIL import Image, ImageDraw, ImageTk
-    PIL_AVAILABLE = True
-except ImportError:
-    PIL_AVAILABLE = False
+    from icons import ICONS
+except Exception:  # icons are optional, the UI still works without them
+    ICONS = {}
 
-# App version and update settings
-APP_VERSION = "1.0.6"  # Update this when releasing new versions
-GITHUB_REPO = "abdullah-alk/Twitch-Game-Changer"  # Change to your actual GitHub repo
+IS_WIN = sys.platform == "win32"
+if IS_WIN:
+    import winreg
+    from ctypes import wintypes
+
+# ----------------------------------------------------------------------------
+# App constants
+# ----------------------------------------------------------------------------
+APP_NAME = "Twitch Game Changer"
+APP_VERSION = "2.0.0"
+GITHUB_REPO = "abdullah-alk/Twitch-Game-Changer"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-UPDATE_CHECK_FILE = None  # Will be set after APP_DATA_DIR is created
-
-# Optional modules (lazy/light usage)
-try:
-    import pystray
-    from pystray import MenuItem as item
-    TRAY_AVAILABLE = True
-except Exception:
-    pystray = None
-    item = None
-    TRAY_AVAILABLE = False
-
-# Detect startup mode
+FEEDBACK_URL = "https://www.instagram.com/m84t1/"
 STARTUP_MODE = "--startup" in sys.argv
+INSTANCE_PORT = 47615
 
-# App directories & files
-APP_DATA_DIR = Path(os.getenv('APPDATA', os.path.expanduser('~'))) / "TwitchGameChanger"
-APP_DATA_DIR.mkdir(exist_ok=True)
-TWITCH_CONFIG_FILE = APP_DATA_DIR / 'twitch_config.json'
-EXCLUDED_GAMES_FILE = APP_DATA_DIR / 'excluded_games.json'
-GAMES_CACHE_FILE = APP_DATA_DIR / 'games_cache.json'
-UPDATE_CHECK_FILE = APP_DATA_DIR / 'last_update_check.json'
+JUST_CHATTING = ("509658", "Just Chatting")
+GAMES_DEMOS = ("66082", "Games + Demos")
 
-# Token Encryption
-class TokenEncryption:
-    """Secure token storage with machine-specific encryption"""
-    @staticmethod
-    def _get_machine_key():
-        try:
-            import uuid, platform
-            machine_id = str(uuid.getnode()) + platform.node()
-            return hashlib.sha256(machine_id.encode()).digest()
-        except: 
-            return hashlib.sha256(b'default_key_fallback').digest()
-    
-    @staticmethod
-    def encrypt(data: str) -> str:
-        if not data: return ""
-        try:
-            from cryptography.fernet import Fernet
-            key = base64.urlsafe_b64encode(TokenEncryption._get_machine_key())
-            return Fernet(key).encrypt(data.encode()).decode()
-        except:
-            # Fallback XOR encryption
-            key = TokenEncryption._get_machine_key()
-            encrypted = bytearray()
-            for i, char in enumerate(data.encode()):
-                encrypted.append(char ^ key[i % len(key)])
-            return base64.b64encode(encrypted).decode()
-    
-    @staticmethod
-    def decrypt(data: str) -> str:
-        if not data: return ""
-        try:
-            from cryptography.fernet import Fernet
-            key = base64.urlsafe_b64encode(TokenEncryption._get_machine_key())
-            return Fernet(key).decrypt(data.encode()).decode()
-        except:
-            try:
-                # Fallback XOR decryption
-                key = TokenEncryption._get_machine_key()
-                encrypted = base64.b64decode(data.encode())
-                decrypted = bytearray()
-                for i, byte in enumerate(encrypted):
-                    decrypted.append(byte ^ key[i % len(key)])
-                return decrypted.decode()
-            except:
-                # Backward compatibility - return plaintext if decryption fails
-                return data
+if IS_WIN:
+    APP_DIR = Path(os.getenv("APPDATA") or Path.home()) / "TwitchGameChanger"
+else:
+    APP_DIR = Path.home() / ".config" / "TwitchGameChanger"
+APP_DIR.mkdir(parents=True, exist_ok=True)
+TWITCH_FILE = APP_DIR / "twitch_config.json"
+EXCLUDED_FILE = APP_DIR / "excluded_games.json"
+GAMES_FILE = APP_DIR / "games_cache.json"
+SETTINGS_FILE = APP_DIR / "settings.json"
+CATEGORY_CACHE_FILE = APP_DIR / "category_cache.json"
+UPDATE_CHECK_FILE = APP_DIR / "last_update_check.json"
+ART_DIR = APP_DIR / "art"
 
-# ---------- Rounded Corner Helper ----------
-def create_rounded_rectangle(width, height, radius, fill_color):
-    """Create a rounded rectangle image using PIL"""
-    if not PIL_AVAILABLE:
+
+def resource_path(name):
+    """Find a bundled file (PyInstaller, install dir or source dir)."""
+    bases = [getattr(sys, "_MEIPASS", None), os.path.dirname(sys.executable),
+             os.path.dirname(os.path.abspath(__file__)), os.getcwd()]
+    for b in bases:
+        if b and os.path.exists(os.path.join(b, name)):
+            return os.path.join(b, name)
+    return None
+
+
+# ----------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------
+def read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def write_json(path, data):
+    try:
+        tmp = Path(str(path) + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def read_text(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return ""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", "ignore")
+    return raw.decode("utf-8-sig", "ignore")
+
+
+def listdir(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
+def npath(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
+_TRADEMARKS = re.compile(r"[\u2122\u00ae\u00a9]")
+
+
+def clean_name(name):
+    return re.sub(r"\s+", " ", _TRADEMARKS.sub("", name or "")).strip()
+
+
+def name_key(name):
+    return re.sub(r"[^a-z0-9]+", "", clean_name(name).lower())
+
+
+TOKEN_HOSTS = {"id.twitch.tv", "api.twitch.tv"}
+
+
+def http(method, url, params=None, data=None, json_body=None, headers=None, timeout=10):
+    """Tiny urllib wrapper. Returns (status, parsed_json_or_None). status 0 = network error."""
+    if params:
+        url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https":
+        return 0, None  # never talk plain http
+    if headers and "Authorization" in headers and parts.hostname not in TOKEN_HOSTS:
+        return 0, None  # a Twitch token is only ever sent to Twitch
+    hdrs = {"User-Agent": f"TwitchGameChanger/{APP_VERSION}", "Accept": "application/json"}
+    hdrs.update(headers or {})
+    body = None
+    if json_body is not None:
+        body = json.dumps(json_body).encode()
+        hdrs["Content-Type"] = "application/json"
+    elif data is not None:
+        body = urllib.parse.urlencode(data).encode()
+        hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, (e.read() or b"")
+    except Exception:
+        return 0, None
+    try:
+        return status, (json.loads(raw) if raw else None)
+    except ValueError:
+        return status, None
+
+
+# ----------------------------------------------------------------------------
+# Token protection (Windows DPAPI - tied to your Windows account)
+# ----------------------------------------------------------------------------
+if IS_WIN:
+    class _BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    _crypt32 = ctypes.WinDLL("crypt32")
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _crypt32.CryptProtectData.argtypes = [ctypes.POINTER(_BLOB), wintypes.LPCWSTR, ctypes.POINTER(_BLOB),
+                                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_BLOB)]
+    _crypt32.CryptProtectData.restype = wintypes.BOOL
+    _crypt32.CryptUnprotectData.argtypes = [ctypes.POINTER(_BLOB), ctypes.c_void_p, ctypes.POINTER(_BLOB),
+                                            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_BLOB)]
+    _crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+
+    def _blob(data):
+        buf = ctypes.create_string_buffer(data, len(data))
+        return _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+    def _dpapi(data, encrypt, entropy=None):
+        blob_in, _keep = _blob(data)
+        ent, _keep2 = _blob(entropy) if entropy else (None, None)
+        blob_out = _BLOB()
+        fn = _crypt32.CryptProtectData if encrypt else _crypt32.CryptUnprotectData
+        if not fn(ctypes.byref(blob_in), None, ctypes.byref(ent) if ent else None, None, None, 0x01,
+                  ctypes.byref(blob_out)):
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            _kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+# Extra secret mixed into the encryption, so other programs running as you can't
+# simply ask Windows to decrypt the token without knowing it belongs to this app.
+DPAPI_ENTROPY = b"TwitchGameChanger/token/v2"
+
+
+def protect(text):
+    if not text:
         return None
-    
-    # Create image with transparency
-    image = Image.new('RGBA', (width, height), (0, 0, 0, 0)) # type: ignore
-    draw = ImageDraw.Draw(image) # type: ignore
-    
-    # Convert hex color to RGB
-    if fill_color.startswith('#'):
-        fill_color = fill_color.lstrip('#')
-        rgb = tuple(int(fill_color[i:i+2], 16) for i in (0, 2, 4))
-    else:
-        rgb = (26, 31, 58)  # Default color
-    
-    # Draw rounded rectangle
-    draw.rounded_rectangle(
-        [(0, 0), (width-1, height-1)],
-        radius=radius,
-        fill=rgb + (255,)
-    )
-    
-    return ImageTk.PhotoImage(image) # type: ignore
-
-class RoundedFrame(tk.Canvas):
-    """A frame with rounded corners"""
-    def __init__(self, parent, width, height, corner_radius, bg_color, **kwargs):
-        tk.Canvas.__init__(self, parent, width=width, height=height, 
-                          bg=parent['bg'], highlightthickness=0, **kwargs)
-        self.corner_radius = corner_radius
-        self.bg_color = bg_color
-        
-        if PIL_AVAILABLE:
-            self._draw_rounded_rect()
-        else:
-            # Fallback: just use regular rectangle
-            self.create_rectangle(0, 0, width, height, fill=bg_color, outline=bg_color)
-    
-    def _draw_rounded_rect(self):
-        """Draw a rounded rectangle on the canvas"""
-        width = self.winfo_reqwidth()
-        height = self.winfo_reqheight()
-        radius = self.corner_radius
-        
-        # Convert hex to RGB
-        if self.bg_color.startswith('#'):
-            hex_color = self.bg_color.lstrip('#')
-            r, g, b = tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
-            rgb_color = f'#{r:02x}{g:02x}{b:02x}'
-        else:
-            rgb_color = self.bg_color
-        
-        # Create polygon points for rounded rectangle
-        points = [
-            radius, 0,
-            width - radius, 0,
-            width, 0,
-            width, radius,
-            width, height - radius,
-            width, height,
-            width - radius, height,
-            radius, height,
-            0, height,
-            0, height - radius,
-            0, radius,
-            0, 0,
-            radius, 0
-        ]
-        
-        # Draw the rounded rectangle
-        self.create_polygon(points, fill=rgb_color, smooth=True, outline=rgb_color)
-
-# ---------- Auto Updater ----------
-class AutoUpdater:
-    """Handles automatic updates from GitHub releases"""
-    
-    def __init__(self, current_version: str, repo: str, api_url: str):
-        self.current_version = current_version
-        self.repo = repo
-        self.api_url = api_url
-        self.last_check_file = UPDATE_CHECK_FILE
-    
-    @staticmethod
-    def parse_version(version_str: str) -> tuple:
-        """Parse version string like '1.0.0' or 'v1.0.0' into tuple (1, 0, 0)"""
+    if IS_WIN:
         try:
-            # Remove 'v' prefix if present
-            version_str = version_str.lstrip('v')
-            # Handle versions like "1.0" or "1.0.0"
-            parts = version_str.split('.')
-            while len(parts) < 3:
-                parts.append('0')
-            return tuple(map(int, parts[:3]))
-        except:
-            return (0, 0, 0)
-    
-    def should_check_for_updates(self) -> bool:
-        """Check if enough time has passed since last update check (24 hours)"""
-        try:
-            if not self.last_check_file.exists(): # type: ignore
-                return True
-            
-            with open(self.last_check_file, 'r') as f: # type: ignore
-                data = json.load(f)
-                last_check = data.get('last_check', 0)
-                # Check every 24 hours
-                return (time.time() - last_check) > 60
-        except:
-            return True
-    
-    def save_last_check(self):
-        """Save the timestamp of the last update check"""
-        try:
-            with open(self.last_check_file, 'w') as f: # type: ignore
-                json.dump({'last_check': time.time()}, f)
-        except:
-            pass
-    
-    def check_for_updates(self) -> dict:
-        """
-        Check GitHub for new releases
-        Returns: dict with 'available', 'version', 'download_url', 'release_notes'
-        """
-        try:
-            import requests
-            response = requests.get(self.api_url, timeout=10)
-            
-            if response.status_code != 200:
-                return {'available': False, 'error': 'Failed to check for updates'}
-            
-            release_data = response.json()
-            latest_version = release_data.get('tag_name', '').lstrip('v')
-            
-            # Compare versions
-            current = self.parse_version(self.current_version)
-            latest = self.parse_version(latest_version)
-            
-            if latest > current:
-                # Find the installer .exe asset
-                download_url = None
-                file_size = 0
-                for asset in release_data.get('assets', []):
-                    name_lower = asset['name'].lower()
-                    # Look for the installer exe (TwitchGameChangerInstaller.exe or similar)
-                    if 'installer' in name_lower and name_lower.endswith('.exe'):
-                        download_url = asset['browser_download_url']
-                        file_size = asset.get('size', 0)
-                        break
-                
-                if not download_url:
-                    # Fallback: look for any .exe
-                    for asset in release_data.get('assets', []):
-                        if asset['name'].endswith('.exe'):
-                            download_url = asset['browser_download_url']
-                            file_size = asset.get('size', 0)
-                            break
-                
-                return {
-                    'available': True,
-                    'version': latest_version,
-                    'download_url': download_url,
-                    'file_size': file_size,
-                    'release_notes': release_data.get('body', 'No release notes available.'),
-                    'html_url': release_data.get('html_url', '')
-                }
-            
-            return {'available': False}
-        
-        except Exception as e:
-            return {'available': False, 'error': str(e)}
-    
-    def download_and_install_update(self, download_url: str, callback=None) -> bool:
-        """
-        Download the installer and run it
-        Returns: True if successful, False otherwise
-        """
-        try:
-            import requests
-            
-            if callback:
-                callback("Downloading installer...")
-            
-            # Download the installer
-            response = requests.get(download_url, stream=True, timeout=60)
-            
-            if response.status_code != 200:
-                if callback:
-                    callback("Failed to download installer")
-                return False
-            
-            # Save installer to temp location
-            installer_path = APP_DATA_DIR / "TwitchGameChangerInstaller_Update.exe"
-            
-            # Download with progress
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded = 0
-            
-            with open(installer_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if callback and total_size > 0:
-                            progress = int((downloaded / total_size) * 100)
-                            callback(f"Downloading... {progress}%")
-            
-            if callback:
-                callback("Starting installer...")
-            
-            # Run the installer silently with /SILENT flag (Inno Setup)
-            # /CLOSEAPPLICATIONS will close the current instance
-            # /RESTARTAPPLICATIONS will restart after install
-            subprocess.Popen([
-                str(installer_path),
-                '/SILENT',
-                '/CLOSEAPPLICATIONS',
-                '/RESTARTAPPLICATIONS'
-            ])
-            
-            # Give installer a moment to start
-            time.sleep(1)
-            
-            return True
-            
-        except Exception as e:
-            if callback:
-                callback(f"Update failed: {str(e)}")
-            return False
-    
-    def download_installer_for_manual_install(self, download_url: str, callback=None) -> str:
-        """
-        Download installer for manual installation
-        Returns: Path to downloaded installer or None
-        """
-        try:
-            import requests
-            
-            if callback:
-                callback("Downloading installer...")
-            
-            response = requests.get(download_url, stream=True, timeout=60)
-            
-            if response.status_code != 200:
-                return None # type: ignore
-            
-            installer_path = APP_DATA_DIR / "TwitchGameChangerInstaller_Update.exe"
-            
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded = 0
-            
-            with open(installer_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if callback and total_size > 0:
-                            progress = int((downloaded / total_size) * 100)
-                            callback(f"Downloading... {progress}%")
-            
-            if callback:
-                callback("Download complete!")
-            
-            return str(installer_path)
-            
+            out = _dpapi(text.encode(), True, DPAPI_ENTROPY)
+            if out:
+                return "dpapi2:" + base64.b64encode(out).decode()
         except Exception:
-            return None # type: ignore
+            pass
+    return "b64:" + base64.b64encode(text.encode()).decode()
 
-# Data Models
+
+def unprotect(value):
+    if not value:
+        return None
+    try:
+        if value.startswith("dpapi2:"):
+            out = _dpapi(base64.b64decode(value[7:]), False, DPAPI_ENTROPY) if IS_WIN else None
+            return out.decode() if out else None
+        if value.startswith("dpapi:"):
+            out = _dpapi(base64.b64decode(value[6:]), False) if IS_WIN else None
+            return out.decode() if out else None
+        if value.startswith("b64:"):
+            return base64.b64decode(value[4:]).decode()
+    except Exception:
+        return None
+    return _legacy_decrypt(value)
+
+
+def _legacy_decrypt(value):
+    """Read tokens saved by v1.x so upgrading users stay signed in when possible."""
+    import hashlib
+    import platform
+    import uuid
+    key = hashlib.sha256((str(uuid.getnode()) + platform.node()).encode()).digest()
+    try:
+        from cryptography.fernet import Fernet  # only present if the user has it installed
+        return Fernet(base64.urlsafe_b64encode(key)).decrypt(value.encode()).decode()
+    except Exception:
+        pass
+    try:
+        enc = base64.b64decode(value.encode())
+        dec = bytes(b ^ key[i % len(key)] for i, b in enumerate(enc)).decode()
+        if dec.isalnum():
+            return dec
+    except Exception:
+        pass
+    return value if value.isalnum() else None
+
+
+# ----------------------------------------------------------------------------
+# Game model
+# ----------------------------------------------------------------------------
 class Game:
-    __slots__ = ['name', 'path', 'platform', 'exe_path', 'alt_paths']  # Reduce memory usage per game object
-    
-    def __init__(self, name: str, path: str, platform: str, exe_path: str = "", alt_paths: List[str] = None): # type: ignore
+    __slots__ = ("name", "platforms", "dirs", "exes", "manual")
+
+    def __init__(self, name, platforms=None, dirs=None, exes=None, manual=False):
         self.name = name
-        self.path = path
-        self.platform = platform
-        self.exe_path = exe_path if exe_path else path
-        self.alt_paths = alt_paths if alt_paths else []  # Store alternate installation paths for multi-platform games
+        self.platforms = list(platforms or [])
+        self.dirs = list(dirs or [])
+        self.exes = list(exes or [])
+        self.manual = manual
+
+    def add(self, platform=None, d=None, exe=None):
+        if platform and platform not in self.platforms:
+            self.platforms.append(platform)
+        if d and npath(d) not in {npath(x) for x in self.dirs}:
+            self.dirs.append(d)
+        if exe and npath(exe) not in {npath(x) for x in self.exes}:
+            self.exes.append(exe)
+
+    def to_dict(self):
+        return {"name": self.name, "platforms": self.platforms, "dirs": self.dirs,
+                "exes": self.exes, "manual": self.manual}
+
+    @classmethod
+    def from_dict(cls, d):
+        if "platforms" in d:  # v2 format
+            return cls(d["name"], d.get("platforms"), d.get("dirs"), d.get("exes"), d.get("manual", False))
+        # v1 format: name/path/platform/exe_path/alt_paths
+        g = cls(d.get("name", "?"), manual=d.get("platform") == "Other")
+        for p in (d.get("platform") or "Other").split(" + "):
+            g.add(platform=p.strip())
+        for p in [d.get("path")] + list(d.get("alt_paths") or []):
+            if p and p.lower().endswith(".exe"):
+                g.add(exe=p)
+            elif p:
+                g.add(d=p)
+        if d.get("exe_path"):
+            g.add(exe=d["exe_path"])
+        g.dirs = [x for x in g.dirs if is_specific_dir(x)]
+        return g
 
 
-
-# Twitch Integration
-class TwitchBot:
-    CLIENT_ID = 'bx6wngghort5hzinkao14iokr4gj43'  # kept as in file
-    _authenticating = False  # Class-level flag to prevent multiple auth dialogs
-
-    def __init__(self):
-        self.config = self.load_config()
-        # Decrypt tokens on load
-        encrypted_access_token = self.config.get('access_token')
-        encrypted_refresh_token = self.config.get('refresh_token')
-        self.access_token = TokenEncryption.decrypt(encrypted_access_token) if encrypted_access_token else None
-        self.refresh_token = TokenEncryption.decrypt(encrypted_refresh_token) if encrypted_refresh_token else None
-        self.user_id = self.config.get('user_id', None)
-        self.token_timestamp = self.config.get('token_timestamp', 0)
-
-    def load_config(self) -> dict:
+def load_games():
+    data = read_json(GAMES_FILE, None)
+    if data is None:
+        return None
+    items = data.get("games", []) if isinstance(data, dict) else data
+    games = []
+    for d in items:
         try:
-            if TWITCH_CONFIG_FILE.exists():
-                with open(TWITCH_CONFIG_FILE, 'r') as f:
-                    cfg = json.load(f)
-                    return cfg
+            games.append(Game.from_dict(d))
         except Exception:
             pass
-        return {'channel_name': '', 'enabled': False, 'access_token': None, 'user_id': None, 'last_token_refresh': 0}
-
-    def save_config(self):
-        try:
-            import time
-            # Encrypt tokens before saving
-            config_to_save = self.config.copy()
-            if self.access_token:
-                config_to_save['access_token'] = TokenEncryption.encrypt(self.access_token)
-            if self.refresh_token:
-                config_to_save['refresh_token'] = TokenEncryption.encrypt(self.refresh_token)
-            
-            # Ensure token_timestamp is saved (critical for age calculation!)
-            if hasattr(self, 'token_timestamp'):
-                config_to_save['token_timestamp'] = self.token_timestamp
-            
-            # Save last refresh timestamp
-            if 'last_token_refresh' not in config_to_save:
-                config_to_save['last_token_refresh'] = time.time()
-            
-            with open(TWITCH_CONFIG_FILE, 'w') as f:
-                json.dump(config_to_save, f, indent=2)
-        except Exception:
-            pass
-
-    def update_config(self, channel: str, enabled: bool):
-        self.config['channel_name'] = channel
-        self.config['enabled'] = enabled
-        if self.access_token:
-            self.config['access_token'] = self.access_token  # Will be encrypted in save_config
-        if self.user_id:
-            self.config['user_id'] = self.user_id
-        self.save_config()
-    
-    def is_authenticated(self) -> bool:
-        """Check if user is authenticated with valid token and enabled"""
-        return (self.access_token is not None and 
-                self.config.get('enabled', False) and 
-                self.config.get('channel_name', '') != '')
-
-    def authenticate(self, silent: bool = False) -> bool:
-        """Device flow with refresh token storage for perpetual authentication. 
-        Only one auth dialog at a time.
-        
-        Args:
-            silent: If True, fail silently without showing UI (for automatic re-auth attempts)
-        """
-        # Prevent multiple authentication dialogs
-        if TwitchBot._authenticating:
-            return False
-        
-        # NOTE: We removed the channel_name check here because:
-        # 1. Channel name is fetched automatically after authentication
-        # 2. This was blocking initial authentication attempts
-        # The channel_name will be populated by get_user_id() after successful auth
-        
-        # If silent mode and we already have a refresh token, don't show dialog
-        # This means tokens expired and we should just wait for manual re-auth
-        if silent and self.refresh_token is not None:
-            return False
-        
-        try:
-            TwitchBot._authenticating = True
-            import requests, webbrowser, time, threading
-            r = requests.post('https://id.twitch.tv/oauth2/device',
-                              data={'client_id': self.CLIENT_ID,
-                                    'scopes': 'channel:manage:broadcast'},
-                              timeout=10)
-            if r.status_code != 200:
-                TwitchBot._authenticating = False
-                return False
-
-            data = r.json()
-            user_code, device_code = data['user_code'], data['device_code']
-            verify_url = data.get('verification_uri', 'https://www.twitch.tv/activate')
-            expires_in = data.get('expires_in', 1800)
-            interval = data.get('interval', 5)
-
-            # Only open browser and show popup if not in silent mode
-            if not silent:
-                webbrowser.open(verify_url)
-
-                popup = tk.Toplevel()
-                popup.title("Twitch Authentication")
-                popup.geometry("450x320")
-                popup.configure(bg="#0f1629")
-
-                tk.Label(popup, text="🔐 Twitch Authentication",
-                         font=("Segoe UI", 16, "bold"), bg="#0f1629", fg="#ffffff").pack(pady=15)
-                tk.Label(popup, text="Enter this code on Twitch:",
-                         bg="#0f1629", fg="#9ca3af", font=("Segoe UI", 11)).pack()
-                tk.Label(popup, text=user_code,
-                         bg="#0f1629", fg="#9146ff", font=("Segoe UI", 34, "bold")).pack(pady=10)
-                tk.Label(popup, text="Waiting for you to authorize...",
-                         bg="#0f1629", fg="#60a5fa").pack(pady=10)
-                
-                # Perpetual auth message
-                info_frame = tk.Frame(popup, bg="#1a1f3a")
-                info_frame.pack(pady=15, padx=30, fill="x")
-                tk.Label(info_frame, text="✨ This is a one-time setup!", font=("Segoe UI", 10, "bold"), bg="#1a1f3a", fg="#10b981").pack(pady=6)
-                tk.Label(info_frame, text="After authentication, your tokens will\nauto-refresh every 2-3 hours forever!", font=("Segoe UI", 9), bg="#1a1f3a", fg="#9ca3af", justify="center").pack(pady=(0, 6))
-
-            token_data = {}
-
-            def poll():
-                start = time.time()
-                while time.time() - start < expires_in:
-                    time.sleep(interval)
-                    t = requests.post('https://id.twitch.tv/oauth2/token', data={
-                        'client_id': self.CLIENT_ID,
-                        'device_code': device_code,
-                        'grant_type': 'urn:ietf:params:oauth:grant-type:device_code'
-                    }, timeout=10)
-                    if t.status_code == 200:
-                        token_data.update(t.json())
-                        if not silent:
-                            popup.after(0, popup.destroy) # type: ignore
-                        break
-
-            threading.Thread(target=poll, daemon=True).start()
-            
-            if not silent:
-                popup.wait_window() # type: ignore
-            else:
-                # In silent mode, just wait for the polling to complete
-                time.sleep(2)  # Give it a moment, but don't block forever
-
-            if 'access_token' in token_data:
-                self.access_token = token_data['access_token']
-                self.refresh_token = token_data.get('refresh_token')
-                self.token_timestamp = time.time()
-                
-                
-                
-                self.config.update({
-                    'access_token': self.access_token,
-                    'refresh_token': self.refresh_token,
-                    'token_timestamp': self.token_timestamp
-                })
-                self.save_config()
-                TwitchBot._authenticating = False
-                return True
-            
-            TwitchBot._authenticating = False
-            return False
-        except Exception:
-            TwitchBot._authenticating = False
-            return False
-
-    def refresh_access_token(self) -> bool: # type: ignore
-        """Use stored refresh_token to get a new access_token silently.
-        For Twitch device code flow, refresh tokens work indefinitely if used regularly.
-        
-        IMPORTANT: Device flow does NOT need client_secret to refresh!"""
-        if not self.refresh_token:
-            return False
-        
-        try:
-            import requests
-            import time
-            
-            # For device code flow, only send client_id and refresh_token
-            # Do NOT send client_secret (we don't have one and don't need one!)
-            r = requests.post('https://id.twitch.tv/oauth2/token', data={
-                'grant_type': 'refresh_token',
-                'refresh_token': self.refresh_token,
-                'client_id': self.CLIENT_ID
-            }, timeout=10)
-            
-            
-            if r.status_code == 200:
-                d = r.json()
-                old_timestamp = self.token_timestamp
-                
-                self.access_token = d.get('access_token')
-                self.token_timestamp = time.time()
-                self.config['access_token'] = self.access_token
-                self.config['token_timestamp'] = self.token_timestamp
-                self.config['last_token_refresh'] = time.time()
-                
-                # IMPORTANT: Twitch may return a new refresh token - update it!
-                if 'refresh_token' in d:
-                    self.refresh_token = d['refresh_token']
-                    self.config['refresh_token'] = self.refresh_token
-                
-                self.save_config()
-                
-                # Show timestamp reset
-                return True
-                
-            elif r.status_code == 400:
-                # Parse error details
-                try:
-                    error_data = r.json()
-                    error_msg = error_data.get('message', '')
-                    error_status = error_data.get('status', '')
-                    
-                    # Check if it's an invalid refresh token
-                    if 'invalid' in error_msg.lower() or 'token' in error_msg.lower():
-                        # Only clear the refresh token if it's truly invalid
-                        self.refresh_token = None
-                        self.config['refresh_token'] = None
-                        self.save_config()
-                        return False
-                    else:
-                        # Some other 400 error - don't destroy the token yet
-                        
-                        return False
-                except:
-                    return False
-                    
-            elif r.status_code == 401:
-                # Clear invalid refresh token
-                self.refresh_token = None
-                self.config['refresh_token'] = None
-                self.save_config()
-                return False
-                
-                
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            return False
-
-    def ensure_token_valid(self) -> bool:
-        """Check if token is valid and refresh if needed.
-        
-        Device flow tokens from Twitch:
-        - Access tokens last ~4 hours
-        - Refresh tokens work FOREVER if used regularly
-        - We refresh at 3 hours to stay safe
-        
-        Returns True if token is valid, False if user needs to re-authenticate"""
-        import time
-        
-        # If no access token at all, can't validate
-        if not self.access_token:
-            return False
-        
-        # Calculate token age
-        token_age = time.time() - self.token_timestamp if self.token_timestamp else float('inf')
-        hours = token_age / 3600
-        THREE_HOURS = 3 * 60 * 60  # 3 hours in seconds
-        
-        
-        # Proactively refresh at 3 hours (before 4-hour expiration)
-        if token_age >= THREE_HOURS:
-            
-            if self.refresh_token:
-                if self.refresh_access_token():
-                    return True
-                
-                    # Fall through to validation
-                # Fall through to validation
-        
-        try:
-            import requests
-            headers = {
-                'Authorization': f'Bearer {self.access_token}',
-                'Client-Id': self.CLIENT_ID
-            }
-            r = requests.get('https://api.twitch.tv/helix/users', headers=headers, timeout=6)
-            
-            
-            if r.status_code == 200:
-                # Token is valid!
-                return True
-                
-            elif r.status_code == 401:
-                # Token expired or invalid
-                
-                # Try emergency refresh if we have a refresh token
-                if self.refresh_token:
-                    if self.refresh_access_token():
-                        return True
-                
-                # Can't recover - clear everything
-                self.access_token = None
-                self.refresh_token = None
-                self.config['access_token'] = None
-                self.config['refresh_token'] = None
-                self.save_config()
-                return False
-                
-            else:
-                # Unexpected error - be optimistic
-                return True
-                
-        except Exception as e:
-            # Network error - assume token is okay
-            return True
-
-    def get_user_id(self) -> bool:
-        if not self.access_token:
-            return False
-        try:
-            import requests
-            headers = {'Authorization': f'Bearer {self.access_token}'}
-            # try /userinfo first
-            try:
-                resp = requests.get('https://id.twitch.tv/oauth2/userinfo', headers=headers, timeout=10)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    self.user_id = data.get('sub')
-                    self.config['channel_name'] = data.get('preferred_username', self.config.get('channel_name', ''))
-                    self.save_config()
-                    return True
-            except Exception:
-                pass
-
-            headers = {'Authorization': f'Bearer {self.access_token}', 'Client-Id': self.CLIENT_ID}
-            resp = requests.get('https://api.twitch.tv/helix/users', headers=headers, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get('data'):
-                    user = data['data'][0]
-                    self.user_id = user.get('id')
-                    self.config['channel_name'] = user.get('login', self.config.get('channel_name', ''))
-                    self.save_config()
-                    return True
-            return False
-        except Exception:
-            return False
-
-    # Game name mapping for games that have different names on Twitch
-    GAME_NAME_MAPPING = {
-        'little nightmares enhanced edition': 'Little Nightmares II Enhanced Edition',
-        'little nightmares': 'Little Nightmares II Enhanced Edition',
-        # Add more mappings here as needed
-    }
-
-    def smart_search_game(self, game_name: str, is_game_running=True):
-        """
-        Smart Twitch category picker:
-        - Exact match first
-        - If not found, take top result
-        - If no results but a game is running, set to 'Games + Demos'
-        - If nothing running, set to 'Just Chatting'
-        """
-        if not game_name:
-            # No active game detected → Just Chatting
-            return "509658"
-
-        # Apply game name mapping if exists
-        game_name_lower = game_name.strip().lower()
-        mapped_name = self.GAME_NAME_MAPPING.get(game_name_lower, game_name)
-
-        try:
-            import requests
-            headers = {
-                'Authorization': f'Bearer {self.access_token}',
-                'Client-Id': self.CLIENT_ID
-            }
-
-            # Search Twitch categories
-            r = requests.get(
-                'https://api.twitch.tv/helix/search/categories',
-                params={'query': mapped_name},
-                headers=headers,
-                timeout=6
-            )
-
-            if r.status_code == 200:
-                results = r.json().get('data', [])
-                if results:
-                    lower_query = mapped_name.strip().lower()
-
-                    # 1️⃣ Exact match (case-insensitive)
-                    for item in results:
-                        if item.get('name', '').strip().lower() == lower_query:
-                            return item['id']
-
-                    # 2️⃣ Top result fallback
-                    return results[0]['id']
-
-            # 3️⃣ If no result but a game is running → Games + Demos
-            if is_game_running:
-                # Games + Demos category ID (verified from Twitch)
-                return "66082"
-
-            # 4️⃣ No game → Just Chatting
-            return "509658"
-
-        except Exception:
-            # Network or token error → fallback depending on context
-            return "66082" if is_game_running else "509658"
+    return games
 
 
+def save_games(games):
+    write_json(GAMES_FILE, {"version": 2, "games": [g.to_dict() for g in games]})
 
 
+# Folders that are too broad to treat as "this folder = this game"
+BROAD_DIRS = {"program files", "program files (x86)", "windows", "users", "games", "steamlibrary",
+              "steam", "steamapps", "common", "epic games", "xboxgames", "riot games", "gog galaxy",
+              "gog games", "programdata", "ea games", "ubisoft", "ubisoft game launcher", "battle.net",
+              "windowsapps", "appdata", "desktop", "downloads", "documents"}
 
-    def change_category(self, game_name: str) -> bool:
-        if not self.config.get('enabled'):
-            return False
-        
-        # Ensure token is valid (will refresh if > 2.5 hours old)
-        if not self.ensure_token_valid():
-            return False
 
-        if not self.user_id and not self.get_user_id():
-            return False
-        
-        # Try API call with automatic retry on token expiration
-        max_retries = 2
-        for attempt in range(max_retries):
-            try:
-                import requests
-                if game_name.lower() == "just chatting":
-                    game_id = "509658"
-                else:
-                    game_id = self.smart_search_game(game_name, is_game_running=bool(game_name))
-                    if not game_id:
-                        game_id = "66082" if game_name else "509658"
-                
-                headers = {'Authorization': f'Bearer {self.access_token}', 
-                          'Client-Id': self.CLIENT_ID, 
-                          'Content-Type': 'application/json'}
-                data = {'game_id': game_id}
-                resp = requests.patch(
-                    f'https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}', 
-                    headers=headers, 
-                    json=data, 
-                    timeout=8
-                )
-                
-                # Success!
-                if resp.status_code == 204:
-                    return True
-                
-                # Token expired (401) - refresh and retry
-                if resp.status_code == 401 and attempt < max_retries - 1:
-                    if self.refresh_access_token():
-                        continue  # Retry with new token
-                    else:
-                        return False
-                
-                # Other error
-                return False
-                
-            except Exception:
-                # On error, try refresh on next attempt
-                if attempt < max_retries - 1 and self.refresh_token:
-                    self.refresh_access_token()
-                    continue
-                return False
-        
+def is_specific_dir(d):
+    try:
+        parts = Path(d).parts
+    except Exception:
         return False
-
-# Game Scanner
-class GameScanner:
-    # Applications that should NEVER be included in scans
-    PERMANENT_EXCLUSIONS = {
-        'Steamworks Common Redistributables',
-        'Wallpaper Engine',
-        'wallpaper engine',
-    }
-    
-    def __init__(self):
-        self.excluded = self.load_excluded()
-
-    def load_excluded(self) -> Set[str]:
-        try:
-            if EXCLUDED_GAMES_FILE.exists():
-                with open(EXCLUDED_GAMES_FILE, 'r') as f:
-                    return set(json.load(f).get('excluded', []))
-        except Exception:
-            pass
-        return set()
-
-    def save_excluded(self):
-        try:
-            with open(EXCLUDED_GAMES_FILE, 'w') as f:
-                json.dump({'excluded': list(self.excluded)}, f, indent=2)
-        except Exception:
-            pass
-
-    def exclude(self, name: str):
-        self.excluded.add(name)
-        self.save_excluded()
-
-    def unexclude(self, name: str):
-        if name in self.excluded:
-            self.excluded.remove(name)
-            self.save_excluded()
-            return True
+    if len(parts) < 2 or parts[-1].lower() in BROAD_DIRS:
         return False
+    if npath(d) in (npath(str(Path.home())), npath(os.environ.get("WINDIR", r"C:\Windows"))):
+        return False
+    return True
 
-    def get_excluded_list(self) -> List[str]:
-        return sorted(list(self.excluded))
 
-    def is_excluded(self, name: str) -> bool:
-        # Check if in permanent exclusions (case-insensitive)
-        name_lower = name.lower()
-        for perm_exclusion in self.PERMANENT_EXCLUSIONS:
-            if name_lower == perm_exclusion.lower():
-                return True
-        # Check user exclusions
-        return name in self.excluded
+# Popular games detected by their process name even if they were never scanned.
+KNOWN_EXES = {
+    "marvel-win64-shipping.exe": "Marvel Rivals",
+    "marvelrivals-win64-shipping.exe": "Marvel Rivals",
+    "valorant-win64-shipping.exe": "VALORANT",
+    "fortniteclient-win64-shipping.exe": "Fortnite",
+    "league of legends.exe": "League of Legends",
+    "cs2.exe": "Counter-Strike",
+    "dota2.exe": "Dota 2",
+    "r5apex.exe": "Apex Legends",
+    "r5apex_dx12.exe": "Apex Legends",
+    "overwatch.exe": "Overwatch 2",
+    "gta5.exe": "Grand Theft Auto V",
+    "gta5_enhanced.exe": "Grand Theft Auto V",
+    "rdr2.exe": "Red Dead Redemption 2",
+    "rocketleague.exe": "Rocket League",
+    "robloxplayerbeta.exe": "Roblox",
+    "minecraft.windows.exe": "Minecraft",
+    "eldenring.exe": "ELDEN RING",
+    "nightreign.exe": "ELDEN RING NIGHTREIGN",
+    "destiny2.exe": "Destiny 2",
+    "tslgame.exe": "PUBG: BATTLEGROUNDS",
+    "rainbowsix.exe": "Tom Clancy's Rainbow Six Siege",
+    "rainbowsix_vulkan.exe": "Tom Clancy's Rainbow Six Siege",
+    "project8.exe": "Deadlock",
+    "wow.exe": "World of Warcraft",
+    "hearthstone.exe": "Hearthstone",
+    "diablo iv.exe": "Diablo IV",
+    "sc2_x64.exe": "StarCraft II",
+    "cyberpunk2077.exe": "Cyberpunk 2077",
+    "witcher3.exe": "The Witcher 3: Wild Hunt",
+    "rustclient.exe": "Rust",
+    "deadbydaylight-win64-shipping.exe": "Dead by Daylight",
+    "escapefromtarkov.exe": "Escape from Tarkov",
+    "bg3.exe": "Baldur's Gate 3",
+    "bg3_dx11.exe": "Baldur's Gate 3",
+    "helldivers2.exe": "HELLDIVERS 2",
+    "palworld-win64-shipping.exe": "Palworld",
+    "genshinimpact.exe": "Genshin Impact",
+    "starrail.exe": "Honkai: Star Rail",
+    "zenlesszonezero.exe": "Zenless Zone Zero",
+    "warframe.x64.exe": "Warframe",
+    "fallguys_client_game.exe": "Fall Guys",
+    "among us.exe": "Among Us",
+    "phasmophobia.exe": "Phasmophobia",
+    "lethal company.exe": "Lethal Company",
+    "terraria.exe": "Terraria",
+    "stardew valley.exe": "Stardew Valley",
+    "lostark.exe": "Lost Ark",
+    "huntgame.exe": "Hunt: Showdown 1896",
+    "sotgame.exe": "Sea of Thieves",
+    "osu!.exe": "osu!",
+    "vrchat.exe": "VRChat",
+    "narakabladepoint.exe": "NARAKA: BLADEPOINT",
+    "monsterhunterwilds.exe": "Monster Hunter Wilds",
+    "brawlhalla.exe": "Brawlhalla",
+    "eurotrucks2.exe": "Euro Truck Simulator 2",
+}
 
-    def get_drives(self) -> List[str]:
-        import string
-        return [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
+# Twitch uses a different name for some games
+CATEGORY_ALIASES = {
+    "overwatch": "Overwatch 2",
+    "counter-strike 2": "Counter-Strike",
+    "counter-strike: global offensive": "Counter-Strike",
+    "little nightmares enhanced edition": "Little Nightmares II Enhanced Edition",
+    "pubg": "PUBG: BATTLEGROUNDS",
+}
 
-    def scan_steam(self) -> List[Game]:
-        games = []
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
-            steam_path = Path(winreg.QueryValueEx(key, "SteamPath")[0])
-            winreg.CloseKey(key)
 
-            library_file = steam_path / "steamapps" / "libraryfolders.vdf"
-            if library_file.exists():
-                with open(library_file, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        if '"path"' in line:
-                            path = line.split('"')[3].replace('\\\\', '\\')
-                            steamapps = Path(path) / "steamapps"
-                            if steamapps.exists():
-                                for acf in steamapps.glob("appmanifest_*.acf"):
-                                    try:
-                                        with open(acf, 'r', encoding='utf-8') as af:
-                                            content = af.read()
-                                            name = installdir = None
-                                            for l in content.split('\n'):
-                                                if '"name"' in l:
-                                                    name = l.split('"')[3]
-                                                if '"installdir"' in l:
-                                                    installdir = l.split('"')[3]
-                                            if name and installdir and not self.is_excluded(name):
-                                                gpath = steamapps / "common" / installdir
-                                                if gpath.exists():
-                                                    exe_found = None
-                                                    
-                                                    # Special handling for Marvel Rivals on Steam
-                                                    if "marvel rivals" in name.lower():
-                                                        # NOTE: Game uses "Marvel" not "MarvelRivals" in exe names!
-                                                        marvel_exes = [
-                                                            gpath / "Marvel-Win64-Shipping.exe",
-                                                            gpath / "Marvel" / "Binaries" / "Win64" / "Marvel-Win64-Shipping.exe",
-                                                            gpath / "Binaries" / "Win64" / "Marvel-Win64-Shipping.exe",
-                                                            gpath / "MarvelGame" / "Marvel" / "Binaries" / "Win64" / "Marvel-Win64-Shipping.exe",
-                                                            # Also check for MarvelRivals variant
-                                                            gpath / "MarvelRivals" / "Binaries" / "Win64" / "MarvelRivals-Win64-Shipping.exe",
-                                                            gpath / "Binaries" / "Win64" / "MarvelRivals-Win64-Shipping.exe",
-                                                            gpath / "MarvelRivals-Win64-Shipping.exe",
-                                                        ]
-                                                        for marvel_exe in marvel_exes:
-                                                            if marvel_exe.exists():
-                                                                exe_found = marvel_exe
-                                                                break
-                                                        
-                                                        # If still not found, do a deep search for Marvel Rivals specifically
-                                                        if not exe_found:
-                                                            try:
-                                                                for root, dirs, files in os.walk(gpath):
-                                                                    depth = root[len(str(gpath)):].count(os.sep)
-                                                                    if depth > 5:
-                                                                        dirs.clear()
-                                                                        continue
-                                                                    for file in files:
-                                                                        file_lower = file.lower()
-                                                                        # Look for Marvel-Win64-Shipping.exe OR MarvelRivals-Win64-Shipping.exe
-                                                                        if (file_lower.endswith('-win64-shipping.exe') and 
-                                                                            ('marvel-' in file_lower or 'marvelrivals-' in file_lower)):
-                                                                            exe_found = Path(root) / file
-                                                                            break
-                                                                    if exe_found:
-                                                                        break
-                                                            except Exception:
-                                                                pass
-                                                    
-                                                    # Standard exe detection if not found yet (for non-Marvel games or as fallback)
-                                                    if not exe_found:
-                                                        common_exes = [
-                                                            gpath / f"{installdir}.exe",
-                                                            gpath / f"{name}.exe",
-                                                            gpath / "bin" / f"{installdir}.exe",
-                                                            gpath / "Binaries" / "Win64" / f"{installdir}.exe",
-                                                            gpath / "Binaries" / "Win64" / f"{name}.exe",
-                                                            gpath / f"{installdir}-Win64-Shipping.exe",
-                                                            gpath / "Game" / f"{installdir}.exe",
-                                                            gpath / "Client" / f"{installdir}.exe",
-                                                        ]
-                                                        for exe_path in common_exes:
-                                                            if exe_path.exists():
-                                                                exe_found = exe_path
-                                                                break
-                                                    if not exe_found:
-                                                        try:
-                                                            skip_patterns = ['unins', 'install', 'setup', 'crash', 'report', 'redist', 'dotnet', 'directx', 'vcredist', 'unity', 'unreal', 'launcher']
-                                                            
-                                                            # For Marvel Rivals specifically, ONLY accept shipping exe
-                                                            if "marvel rivals" in name.lower():
-                                                                exes_root = [e for e in gpath.glob("*.exe") 
-                                                                            if 'shipping' in e.stem.lower() and not any(skip in e.stem.lower() for skip in skip_patterns)]
-                                                            else:
-                                                                exes_root = [e for e in gpath.glob("*.exe") 
-                                                                            if not any(skip in e.stem.lower() for skip in skip_patterns)]
-                                                            
-                                                            if exes_root:
-                                                                game_exes = [e for e in exes_root if 'game' in e.stem.lower() or installdir.lower() in e.stem.lower()]
-                                                                exe_found = game_exes[0] if game_exes else exes_root[0]
-                                                            else:
-                                                                for root, dirs, files in os.walk(gpath):
-                                                                    depth = root[len(str(gpath)):].count(os.sep)
-                                                                    if depth > 3:
-                                                                        dirs.clear()
-                                                                        continue
-                                                                    
-                                                                    # For Marvel Rivals, ONLY look for shipping exe
-                                                                    if "marvel rivals" in name.lower():
-                                                                        exe_files = [f for f in files if f.endswith('.exe') 
-                                                                                    and 'shipping' in f.lower()
-                                                                                    and ('marvel-' in f.lower() or 'marvelrivals-' in f.lower())
-                                                                                    and not any(skip in f.lower() for skip in skip_patterns)]
-                                                                    else:
-                                                                        exe_files = [f for f in files if f.endswith('.exe') 
-                                                                                    and not any(skip in f.lower() for skip in skip_patterns)]
-                                                                    
-                                                                    if exe_files:
-                                                                        game_exes = [f for f in exe_files if 'game' in f.lower() or installdir.lower() in f.lower()]
-                                                                        exe_found = Path(root) / (game_exes[0] if game_exes else exe_files[0])
-                                                                        break
-                                                        except Exception:
-                                                            pass
-                                                    games.append(Game(name, str(gpath), "Steam", str(exe_found) if exe_found else ""))
-                                    except Exception:
-                                        continue
-        except Exception:
-            pass
-        return games
+# ----------------------------------------------------------------------------
+# Game scanner
+# ----------------------------------------------------------------------------
+def get_drives():
+    if not IS_WIN:
+        return ["/"]
+    drives = []
+    try:
+        k32 = ctypes.windll.kernel32
+        mask = k32.GetLogicalDrives()
+        for i, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+            if mask & (1 << i):
+                root = f"{letter}:\\"
+                if k32.GetDriveTypeW(ctypes.c_wchar_p(root)) in (2, 3):  # removable / fixed only
+                    drives.append(root)
+    except Exception:
+        drives = [f"{c}:\\" for c in "CDEFGH" if os.path.isdir(f"{c}:\\")]
+    return drives
 
-    def scan_epic(self) -> List[Game]:
-        games = []
-        manifests = Path(os.environ.get('PROGRAMDATA', 'C:\\ProgramData')) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
-        if manifests.exists():
-            for manifest in manifests.glob("*.item"):
-                try:
-                    with open(manifest, 'r') as f:
-                        data = json.load(f)
-                        name = data.get('DisplayName')
-                        location = data.get('InstallLocation')
-                        if name and location and Path(location).exists() and not self.is_excluded(name):
-                            gpath = Path(location)
-                            exe_found = None
-                            
-                            # Special handling for Marvel Rivals on Epic
-                            if "marvel rivals" in name.lower():
-                                marvel_exes = [
-                                    gpath / "MarvelRivals" / "Binaries" / "Win64" / "MarvelRivals-Win64-Shipping.exe",
-                                    gpath / "Binaries" / "Win64" / "MarvelRivals-Win64-Shipping.exe",
-                                    gpath / "MarvelRivals-Win64-Shipping.exe",
-                                ]
-                                for marvel_exe in marvel_exes:
-                                    if marvel_exe.exists():
-                                        exe_found = marvel_exe
-                                        break
-                                
-                                # If still not found, do a deep search for Marvel Rivals specifically
-                                if not exe_found:
-                                    try:
-                                        for root, dirs, files in os.walk(gpath):
-                                            depth = root[len(str(gpath)):].count(os.sep)
-                                            if depth > 5:
-                                                dirs.clear()
-                                                continue
-                                            for file in files:
-                                                if file.lower() in ['marvelrivals-win64-shipping.exe', 'marvelrivals.exe']:
-                                                    exe_found = Path(root) / file
-                                                    break
-                                            if exe_found:
-                                                break
-                                    except Exception:
-                                        pass
-                            
-                            # Special handling for Fortnite
-                            elif "fortnite" in name.lower():
-                                fortnite_exes = [
-                                    gpath / "FortniteGame" / "Binaries" / "Win64" / "FortniteClient-Win64-Shipping.exe",
-                                    gpath / "Binaries" / "Win64" / "FortniteClient-Win64-Shipping.exe",
-                                    gpath / "FortniteClient-Win64-Shipping.exe",
-                                ]
-                                for fortnite_exe in fortnite_exes:
-                                    if fortnite_exe.exists():
-                                        exe_found = fortnite_exe
-                                        break
-                                
-                                # If still not found, search for it
-                                if not exe_found:
-                                    try:
-                                        for root, dirs, files in os.walk(gpath):
-                                            depth = root[len(str(gpath)):].count(os.sep)
-                                            if depth > 5:
-                                                dirs.clear()
-                                                continue
-                                            for file in files:
-                                                if file.lower() in ['fortniteclient-win64-shipping.exe', 'fortnite.exe']:
-                                                    exe_found = Path(root) / file
-                                                    break
-                                            if exe_found:
-                                                break
-                                    except Exception:
-                                        pass
-                            
-                            # Standard detection if not found (for other games or as final fallback)
-                            if not exe_found:
-                                skip_patterns = ['unins', 'install', 'setup', 'crash']
-                                # Don't skip 'launcher' for Marvel Rivals and Fortnite
-                                if "marvel rivals" not in name.lower() and "fortnite" not in name.lower():
-                                    skip_patterns.append('launcher')
-                                
-                                for exe in gpath.glob("*.exe"):
-                                    if not any(skip in exe.stem.lower() for skip in skip_patterns):
-                                        exe_found = exe
-                                        break
-                            
-                            games.append(Game(name, location, "Epic Games", str(exe_found) if exe_found else ""))
-                except Exception:
-                    continue
-        return games
 
-    def scan_gog(self) -> List[Game]:
-        games = []
-        try:
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GOG.com\Games")
+def reg_value(hive, path, name, view=0):
+    try:
+        with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | view) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return None
+
+
+def reg_subkeys(hive, path, view=0):
+    try:
+        with winreg.OpenKey(hive, path, 0, winreg.KEY_READ | view) as k:
             i = 0
             while True:
                 try:
-                    subkey = winreg.OpenKey(key, winreg.EnumKey(key, i))
-                    name = winreg.QueryValueEx(subkey, "gameName")[0]
-                    path = winreg.QueryValueEx(subkey, "path")[0]
-                    exe = winreg.QueryValueEx(subkey, "exe")[0]
-                    winreg.CloseKey(subkey)
-                    if Path(path).exists() and not self.is_excluded(name):
-                        exe_path = str(Path(path) / exe)
-                        games.append(Game(name, path, "GOG", exe_path))
-                    i += 1
+                    yield winreg.EnumKey(k, i)
                 except OSError:
-                    break
-            winreg.CloseKey(key)
-        except Exception:
-            pass
-        return games
+                    return
+                i += 1
+    except OSError:
+        return
 
-    def scan_riot(self) -> List[Game]:
-        games = []
-        for drive in self.get_drives():
-            paths = [
-                Path(drive) / "Riot Games",
-                Path(drive) / "Program Files" / "Riot Games",
-                Path(drive) / "ProgramData" / "Riot Games"
-            ]
-            for riot_path in paths:
-                if riot_path.exists():
-                    for folder in riot_path.iterdir():
-                        if folder.is_dir() and folder.name.lower() not in ['riot client', 'metadata']:
-                            exes = list(folder.rglob("*.exe"))
-                            if exes and not self.is_excluded(folder.name):
-                                if not any(g.name == folder.name for g in games):
-                                    exe_found = None
-                                    for exe in folder.glob("*.exe"):
-                                        if not any(skip in exe.stem.lower() for skip in ['unins', 'install', 'setup']):
-                                            exe_found = exe
-                                            break
-                                    games.append(Game(folder.name, str(folder), "Riot Games", str(exe_found) if exe_found else ""))
-        return games
 
-    def scan_battlenet(self) -> List[Game]:
-        games = []
-        blizz_games = [
-            {"name": "Overwatch", "folders": ["Overwatch", "Overwatch 2"], "exe": "Overwatch.exe"},
-            {"name": "World of Warcraft", "folders": ["World of Warcraft"], "exe": "Wow.exe"},
-            {"name": "Diablo III", "folders": ["Diablo III"], "exe": "Diablo III64.exe"},
-            {"name": "Diablo IV", "folders": ["Diablo IV"], "exe": "Diablo IV.exe"},
-            {"name": "Hearthstone", "folders": ["Hearthstone"], "exe": "Hearthstone.exe"},
-            {"name": "StarCraft II", "folders": ["StarCraft II"], "exe": "SC2_x64.exe"},
-            {"name": "Warcraft III", "folders": ["Warcraft III"], "exe": "Warcraft III.exe"},
-            {"name": "Heroes of the Storm", "folders": ["Heroes of the Storm"], "exe": "HeroesOfTheStorm_x64.exe"}
-        ]
-        for drive in self.get_drives():
-            drive_path = Path(drive)
+def _strip(p):
+    return (p or "").strip().strip('"').rstrip("\\/") if p else None
+
+
+class Scanner:
+    NON_GAME = re.compile(r"redistributable|dedicated server|\bsdk\b|soundtrack|^proton|steam linux runtime|"
+                          r"steamvr|wallpaper engine|steamworks|^spacewar$|\btest server\b|\bpublic test\b", re.I)
+    RIOT_NAMES = {"valorant": "VALORANT", "league_of_legends": "League of Legends",
+                  "bacon": "Legends of Runeterra", "lor": "Legends of Runeterra"}
+    BLIZZARD = {"overwatch": "Overwatch 2", "overwatch 2": "Overwatch 2", "world of warcraft": "World of Warcraft",
+                "diablo iii": "Diablo III", "diablo iv": "Diablo IV", "hearthstone": "Hearthstone",
+                "starcraft ii": "StarCraft II", "starcraft": "StarCraft", "warcraft iii": "Warcraft III: Reforged",
+                "heroes of the storm": "Heroes of the Storm", "diablo ii resurrected": "Diablo II: Resurrected",
+                "call of duty": "Call of Duty"}
+
+    def __init__(self):
+        self._uninstall = None
+        self._drives = None
+
+    def drives(self):
+        if self._drives is None:
+            self._drives = get_drives()
+        return self._drives
+
+    def scan(self, excluded, progress=lambda label: None):
+        steps = [("Steam", self.steam), ("Epic Games", self.epic), ("GOG", self.gog),
+                 ("Battle.net", self.battlenet), ("Riot Games", self.riot), ("Xbox", self.xbox),
+                 ("EA", self.ea), ("Ubisoft", self.ubisoft)]
+        raw = []
+        for label, fn in steps:
+            progress(label)
+            if not IS_WIN:
+                continue
             try:
-                for item in drive_path.iterdir():
-                    if not item.is_dir():
-                        continue
-                    for game_info in blizz_games:
-                        for folder_variant in game_info["folders"]:
-                            if item.name.lower() == folder_variant.lower():
-                                exe_found = None
-                                direct_exe = item / game_info["exe"]
-                                if direct_exe.exists() and direct_exe.is_file():
-                                    exe_found = direct_exe
-                                else:
-                                    try:
-                                        for root, dirs, files in os.walk(item):
-                                            depth = root[len(str(item)):].count(os.sep)
-                                            if depth > 3:
-                                                dirs.clear()
-                                                continue
-                                            if game_info["exe"] in files:
-                                                exe_found = Path(root) / game_info["exe"]
-                                                break
-                                    except Exception:
-                                        pass
-                                if exe_found and not self.is_excluded(game_info["name"]):
-                                    if not any(g.name == game_info["name"] for g in games):
-                                        games.append(Game(game_info["name"], str(item), "Battle.net", str(exe_found)))
-                                        break
+                raw.extend(fn())
             except Exception:
                 pass
-        return games
+        self._uninstall = None
+        return merge_games(raw, excluded)
 
-    def scan_xbox(self) -> List[Game]:
-        games = []
-        for drive in self.get_drives():
-            search_paths = [
-                Path(drive) / "xbox",
-                Path(drive) / "Xbox",
-                Path(drive) / "Games" / "xbox",
-                Path(drive) / "Games" / "Xbox"
-            ]
-            for xbox_folder in search_paths:
-                if not xbox_folder.exists():
+    # -- registry "Programs and Features" entries (used by Battle.net, EA, Ubisoft)
+    def uninstall(self):
+        if self._uninstall is not None:
+            return self._uninstall
+        out, seen = [], set()
+        base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        for hive, view in ((winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+                           (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+                           (winreg.HKEY_CURRENT_USER, 0)):
+            for sub in reg_subkeys(hive, base, view):
+                if sub.lower() in seen:
                     continue
-                for game_folder in xbox_folder.iterdir():
-                    if not game_folder.is_dir():
+                vals = {"_key": sub}
+                try:
+                    with winreg.OpenKey(hive, base + "\\" + sub, 0, winreg.KEY_READ | view) as k:
+                        for n in ("DisplayName", "Publisher", "InstallLocation"):
+                            try:
+                                vals[n] = winreg.QueryValueEx(k, n)[0]
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+                seen.add(sub.lower())
+                out.append(vals)
+        self._uninstall = out
+        return out
+
+    def steam(self):
+        root = steam_root()
+        if not root:
+            return []
+        libs = [os.path.normpath(root)]
+        vdf = read_text(os.path.join(root, "steamapps", "libraryfolders.vdf"))
+        for m in re.finditer(r'"path"\s+"([^"]+)"', vdf):
+            p = os.path.normpath(m.group(1).replace("\\\\", "\\"))
+            if npath(p) not in {npath(x) for x in libs}:
+                libs.append(p)
+        out = []
+        for lib in libs:
+            apps = os.path.join(lib, "steamapps")
+            for fn in listdir(apps):
+                if not (fn.startswith("appmanifest_") and fn.endswith(".acf")):
+                    continue
+                txt = read_text(os.path.join(apps, fn))
+                name = _vdf_field(txt, "name")
+                inst = _vdf_field(txt, "installdir")
+                if not name or not inst or self.NON_GAME.search(name):
+                    continue
+                gdir = os.path.join(apps, "common", inst)
+                if os.path.isdir(gdir):
+                    out.append((name, "Steam", gdir, None))
+        return out
+
+    def epic(self):
+        base = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+                            "Epic", "EpicGamesLauncher", "Data", "Manifests")
+        out = []
+        for fn in listdir(base):
+            if not fn.lower().endswith(".item"):
+                continue
+            d = read_json(os.path.join(base, fn), None)
+            if not isinstance(d, dict) or d.get("bIsIncompleteInstall"):
+                continue
+            cats = [str(c).lower() for c in d.get("AppCategories") or []]
+            if cats and "games" not in cats:
+                continue  # Unreal Engine, plugins, ...
+            app, main = d.get("AppName"), d.get("MainGameAppName")
+            if app and main and app != main:
+                continue  # DLC
+            name, loc = d.get("DisplayName"), _strip(d.get("InstallLocation"))
+            if not name or not loc or not os.path.isdir(loc):
+                continue
+            exe = d.get("LaunchExecutable")
+            out.append((name, "Epic Games", loc, os.path.join(loc, exe) if exe else None))
+        return out
+
+    def gog(self):
+        out = []
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            base = r"SOFTWARE\GOG.com\Games"
+            for sub in reg_subkeys(winreg.HKEY_LOCAL_MACHINE, base, view):
+                key = base + "\\" + sub
+                if reg_value(winreg.HKEY_LOCAL_MACHINE, key, "dependsOn", view):
+                    continue  # DLC
+                name = reg_value(winreg.HKEY_LOCAL_MACHINE, key, "gameName", view)
+                path = _strip(reg_value(winreg.HKEY_LOCAL_MACHINE, key, "path", view))
+                exe = reg_value(winreg.HKEY_LOCAL_MACHINE, key, "exe", view)
+                if name and path and os.path.isdir(path):
+                    out.append((name, "GOG", path, os.path.join(path, exe) if exe else None))
+        return out
+
+    def riot(self):
+        out = []
+        meta = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Riot Games", "Metadata")
+        for prod in listdir(meta):
+            if prod.startswith("riot_client"):
+                continue
+            txt = read_text(os.path.join(meta, prod, prod + ".product_settings.yaml"))
+            m = re.search(r'product_install_full_path:\s*"?([^"\r\n]+?)"?\s*$', txt, re.M)
+            if not m:
+                continue
+            path = os.path.normpath(m.group(1).strip())
+            if not os.path.isdir(path):
+                continue
+            pid = prod.split(".")[0].lower()
+            folder = os.path.basename(path)
+            if folder.lower() == "live":
+                folder = os.path.basename(os.path.dirname(path))
+            out.append((self.RIOT_NAMES.get(pid, folder), "Riot Games", path, None))
+        # fallback: look for "Riot Games" folders
+        for drive in self.drives():
+            for base in ("", "Program Files", "Program Files (x86)", "Games"):
+                root = os.path.join(drive, base, "Riot Games")
+                for sub in listdir(root):
+                    low = sub.lower()
+                    if low in ("riot client", "metadata", "vanguard", "riot vanguard") or not os.path.isdir(os.path.join(root, sub)):
                         continue
-                    game_name = game_folder.name
-                    content_folder = game_folder / "Content"
-                    if not content_folder.exists():
-                        content_folder = game_folder / "content"
-                    if content_folder.exists():
-                        exes = list(content_folder.glob("*.exe"))
-                        if exes and not self.is_excluded(game_name):
-                            if not any(g.name == game_name for g in games):
-                                games.append(Game(game_name, str(content_folder), "Xbox", str(exes[0])))
-        return games
+                    name = {"valorant": "VALORANT", "lor": "Legends of Runeterra"}.get(low, sub)
+                    out.append((name, "Riot Games", os.path.join(root, sub), None))
+        return out
 
-    def scan_marvel_rivals_universal(self) -> List[Game]:
-        """Scan all drives for Marvel Rivals standalone install (excluding Steam/Epic).
-        
-        Detects various folder naming conventions:
-        - "Marvel Rivals" (with space)
-        - "MarvelRivals" (no space)
-        - "Marvel_Rivals" (underscore)
-        - And nested installations
-        """
-        games = []
-        found_paths = set()
-        import string
-
-        drives = [f"{d}:\\" for d in string.ascii_uppercase if os.path.exists(f"{d}:\\")]
-
-        for drive in drives:
-            try:
-                for root, dirs, files in os.walk(drive):
-                    skip = ['windows', '$recycle.bin', 'system volume information', 'program files', 'program files (x86)']
-                    dirs[:] = [d for d in dirs if d.lower() not in skip]
-
-                    if root.count(os.sep) - drive.count(os.sep) > 6:
-                        dirs.clear()
-                        continue
-
-                    # Look for folder name containing Marvel Rivals (flexible matching)
-                    folder_name = os.path.basename(root).lower()
-                    
-                    # Check for various naming patterns
-                    is_marvel_folder = (
-                        folder_name == "marvel rivals" or  # "Marvel Rivals" (space)
-                        folder_name == "marvelrivals" or   # "MarvelRivals" (no space)
-                        folder_name == "marvel_rivals" or  # "Marvel_Rivals" (underscore)
-                        folder_name == "marvelsuperwar" or # Alternative name
-                        (("marvel" in folder_name and "rival" in folder_name))  # Contains both words
-                    )
-                    
-                    if is_marvel_folder:
-                        root_lower = root.lower()
-                        
-                        # Skip Steam and Epic installations (already handled by other scanners)
-                        if "steamapps" in root_lower or "epic" in root_lower:
-                            continue
-
-                        game_path = Path(root)
-                        exe_found = None
-
-                        # Look specifically for the shipping exe
-                        # NOTE: Game uses "Marvel" not "MarvelRivals" in exe names!
-                        for r, d2, f2 in os.walk(game_path):
-                            for file in f2:
-                                file_lower = file.lower()
-                                # Look for Marvel-Win64-Shipping.exe OR MarvelRivals-Win64-Shipping.exe
-                                if (file_lower.endswith('-win64-shipping.exe') and 
-                                    ('marvel-' in file_lower or 'marvelrivals-' in file_lower)):
-                                    exe_found = Path(r) / file
-                                    break
-                            if exe_found:
-                                break
-
-                        # Fallback - ONLY accept shipping exe, NOT launcher
-                        if not exe_found:
-                            for r, d2, f2 in os.walk(game_path):
-                                for file in f2:
-                                    file_lower = file.lower()
-                                    # MUST have "shipping" in the name to be accepted
-                                    if (file_lower.endswith(".exe") and 
-                                        "shipping" in file_lower and 
-                                        ("marvel" in file_lower or "marvelrivals" in file_lower) and
-                                        "launcher" not in file_lower):  # Exclude launchers!
-                                        exe_found = Path(r) / file
-                                        break
-                                if exe_found:
-                                    break
-
-                        # Detect platform based on path
-                        if "netease" in root_lower:
-                            platform = "Loading Bay"
-                        elif "riot" in root_lower:
-                            platform = "Riot Games"  
-                        else:
-                            platform = "Other"
-
-                        # Only add if we found a valid exe
-                        if exe_found:
-                            games.append(
-                                Game("Marvel Rivals", str(game_path), platform, str(exe_found))
-                            )
-
-            except:
+    def battlenet(self):
+        out = []
+        for e in self.uninstall():
+            if "blizzard" not in (e.get("Publisher") or "").lower():
                 continue
-
-        return games
-
-
-    def merge_duplicate_games(self, games: List[Game]) -> List[Game]:
-        """Merge games with the same name from different platforms into single entries.
-        
-        This prevents duplicate entries when a game is installed on multiple platforms
-        (e.g., Marvel Rivals on Steam + Epic + Loading Bay shows as one entry).
-        
-        IMPORTANT: Stores ALL installation paths in alt_paths so monitoring works
-        for launches from ANY platform!
-        """
-        game_dict = {}
-        
-        for game in games:
-            # Normalize game name for comparison (case-insensitive, trimmed)
-            game_name_normalized = game.name.lower().strip()
-            
-            if game_name_normalized in game_dict:
-                # Game already exists - merge platforms and paths
-                existing = game_dict[game_name_normalized]
-                
-                # Combine platform names if different
-                if existing.platform != game.platform:
-                    # Parse existing platforms
-                    existing_platforms = existing.platform.split(" + ") if " + " in existing.platform else [existing.platform]
-                    
-                    # Add new platform if not already there
-                    if game.platform not in existing_platforms:
-                        existing_platforms.append(game.platform)
-                    
-                    # Sort and combine
-                    existing_platforms = sorted(set(existing_platforms))
-                    existing.platform = " + ".join(existing_platforms)
-                
-                # ✅ CRITICAL: Store ALL paths for multi-platform detection
-                # This allows monitoring to work when launching from any platform
-                if game.path and game.path != existing.path:
-                    if game.path not in existing.alt_paths:
-                        existing.alt_paths.append(game.path)
-                
-                # Also store alternate exe paths
-                if game.exe_path and game.exe_path != existing.exe_path:
-                    if game.exe_path not in existing.alt_paths:
-                        existing.alt_paths.append(game.exe_path)
-                
-            else:
-                # First time seeing this game - add it
-                game_dict[game_name_normalized] = game
-        
-        return list(game_dict.values())
-
-
-    def scan_all(self) -> List[Game]:
-        all_games = []
-        all_games.extend(self.scan_steam())
-        gc.collect()  # Free memory after Steam scan
-        all_games.extend(self.scan_epic())
-        gc.collect()  # Free memory after Epic scan
-        all_games.extend(self.scan_gog())
-        gc.collect()  # Free memory after GOG scan
-        all_games.extend(self.scan_riot())
-        all_games.extend(self.scan_battlenet())
-        all_games.extend(self.scan_xbox())
-        all_games.extend(self.scan_marvel_rivals_universal())
-        gc.collect()  # Final cleanup
-        
-        # ✅ MERGE DUPLICATE GAMES (same game on multiple platforms)
-        all_games = self.merge_duplicate_games(all_games)
-        
-        return all_games
-
-# Game Monitor
-class GameMonitor:
-    def __init__(self, games: List[Game], twitch: TwitchBot, status_callback):
-        self.games = games
-        self.twitch = twitch
-        self.status_callback = status_callback
-        self.active = False
-        self.tracked_pids = {}
-        self.exe_map = {}
-        self.close_timers = {}
-
-    def build_exe_map(self):
-        self.exe_map.clear()
-        
-        for game in self.games:
-            # Special handling for Marvel Rivals - ALWAYS try to find the shipping exe
-            if "marvel rivals" in game.name.lower():
-                try:
-                    # Collect all paths to scan (main path + alternate paths)
-                    paths_to_scan = [Path(game.path)]
-                    
-                    # ✅ CRITICAL: Also scan alternate paths for multi-platform installations
-                    if hasattr(game, 'alt_paths') and game.alt_paths:
-                        paths_to_scan.extend([Path(p) for p in game.alt_paths if p])
-                    
-                    
-                    # Scan each path (could be Steam, Epic, Loading Bay, etc.)
-                    for idx, game_path in enumerate(paths_to_scan):
-                        
-                        if not game_path.exists():
-                            continue
-                        
-                        exes_found = 0
-                        
-                        # Common Marvel Rivals executable patterns across platforms
-                        # NOTE: The game uses "Marvel" not "MarvelRivals" in exe names!
-                        marvel_patterns = [
-                            # Steam version - uses "Marvel" not "MarvelRivals"
-                            game_path / "Marvel.exe",
-                            game_path / "Marvel-Win64-Shipping.exe",
-                            game_path / "Marvel" / "Binaries" / "Win64" / "Marvel-Win64-Shipping.exe",
-                            game_path / "Binaries" / "Win64" / "Marvel-Win64-Shipping.exe",
-                            
-                            # Also check for MarvelRivals variant (some versions)
-                            game_path / "MarvelRivals.exe",
-                            game_path / "MarvelRivals-Win64-Shipping.exe",
-                            game_path / "MarvelRivals" / "Binaries" / "Win64" / "MarvelRivals-Win64-Shipping.exe",
-                            
-                            # Epic Games version
-                            game_path / "MarvelRivals-Win64-Shipping.exe",
-                            
-                            # NetEase/Standalone Launcher version
-                            game_path / "Game" / "MarvelRivals" / "Binaries" / "Win64" / "MarvelRivals-Win64-Shipping.exe",
-                            game_path / "MarvelGame" / "Marvel" / "Binaries" / "Win64" / "Marvel-Win64-Shipping.exe",
-                        ]
-                        
-                        # Try common patterns first
-                        for pattern_path in marvel_patterns:
-                            if pattern_path.exists() and pattern_path.is_file():
-                                marvel_exe_norm = os.path.normpath(str(pattern_path)).lower()
-                                self.exe_map[marvel_exe_norm] = game.name
-                                exes_found += 1
-                        
-                        # Do a thorough recursive search for ONLY the shipping executable
-                        # Accept EITHER "Marvel" OR "MarvelRivals" in the filename
-                        for root, dirs, files in os.walk(game_path):
-                            depth = root[len(str(game_path)):].count(os.sep)
-                            if depth > 6:  # Increased depth for nested structures
-                                dirs.clear()
-                                continue
-                            for file in files:
-                                file_lower = file.lower()
-                                # Add ONLY the actual game executable with "shipping" in name
-                                # Accept: Marvel-Win64-Shipping.exe OR MarvelRivals-Win64-Shipping.exe
-                                # Reject: Anything with "launcher"
-                                if (file_lower.endswith('.exe') and 
-                                    'shipping' in file_lower and 
-                                    ('marvel-' in file_lower or 'marvelrivals-' in file_lower) and
-                                    'launcher' not in file_lower):
-                                    marvel_exe = Path(root) / file
-                                    marvel_exe_norm = os.path.normpath(str(marvel_exe)).lower()
-                                    if marvel_exe_norm not in self.exe_map:
-                                        self.exe_map[marvel_exe_norm] = game.name
-                                        exes_found += 1
-                        
-                    
-                except Exception as e:
-                    pass
-                # Don't process the rest of the standard logic for Marvel Rivals
+            name, loc = clean_name(e.get("DisplayName")), _strip(e.get("InstallLocation"))
+            if not name or name.lower().startswith("battle.net") or not loc or not os.path.isdir(loc):
                 continue
-            
-            # Special handling for VALORANT - detect actual game exe
-            if "valorant" in game.name.lower():
-                try:
-                    game_path = Path(game.path)
-                    
-                    # Common VALORANT executable patterns
-                    valorant_patterns = [
-                        game_path / "ShooterGame" / "Binaries" / "Win64" / "VALORANT-Win64-Shipping.exe",
-                        game_path / "live" / "ShooterGame" / "Binaries" / "Win64" / "VALORANT-Win64-Shipping.exe",
-                        game_path / "VALORANT" / "live" / "ShooterGame" / "Binaries" / "Win64" / "VALORANT-Win64-Shipping.exe",
-                        game_path / "VALORANT-Win64-Shipping.exe",
-                        game_path / "VALORANT.exe",
-                    ]
-                    
-                    # Try common patterns first
-                    for pattern_path in valorant_patterns:
-                        if pattern_path.exists() and pattern_path.is_file():
-                            valorant_exe_norm = os.path.normpath(str(pattern_path)).lower()
-                            self.exe_map[valorant_exe_norm] = game.name
-                    
-                    # Do a thorough recursive search for VALORANT executables
-                    for root, dirs, files in os.walk(game_path):
-                        depth = root[len(str(game_path)):].count(os.sep)
-                        if depth > 6:  # Limit search depth
-                            dirs.clear()
-                            continue
-                        for file in files:
-                            file_lower = file.lower()
-                            # Add VALORANT game executable
-                            if file_lower.endswith('.exe'):
-                                # Priority: Shipping executable
-                                if 'valorant' in file_lower and 'shipping' in file_lower:
-                                    valorant_exe = Path(root) / file
-                                    valorant_exe_norm = os.path.normpath(str(valorant_exe)).lower()
-                                    self.exe_map[valorant_exe_norm] = game.name
-                                # Also accept VALORANT.exe
-                                elif file_lower == 'valorant.exe':
-                                    valorant_exe = Path(root) / file
-                                    valorant_exe_norm = os.path.normpath(str(valorant_exe)).lower()
-                                    self.exe_map[valorant_exe_norm] = game.name
-                except Exception:
-                    pass
-                # Don't process the rest of the standard logic for VALORANT
-                continue
-            
-            # Standard processing for other games
-            if game.exe_path and os.path.exists(game.exe_path):
-                norm_path = os.path.normpath(game.exe_path).lower()
-                self.exe_map[norm_path] = game.name
-                
-            # Special handling for Fortnite - detect actual game exe
-            if "fortnite" in game.name.lower():
-                try:
-                    game_path = Path(game.path)
-                    
-                    # Common Fortnite executable patterns
-                    fortnite_patterns = [
-                        game_path / "FortniteGame" / "Binaries" / "Win64" / "FortniteClient-Win64-Shipping.exe",
-                        game_path / "Binaries" / "Win64" / "FortniteClient-Win64-Shipping.exe",
-                        game_path / "FortniteClient-Win64-Shipping.exe",
-                        game_path / "FortniteGame" / "Binaries" / "Win64" / "FortniteLauncher.exe",
-                    ]
-                    
-                    # Try common patterns first
-                    for pattern_path in fortnite_patterns:
-                        if pattern_path.exists() and pattern_path.is_file():
-                            fortnite_exe_norm = os.path.normpath(str(pattern_path)).lower()
-                            self.exe_map[fortnite_exe_norm] = game.name
-                    
-                    # Do a thorough recursive search for Fortnite executables
-                    for root, dirs, files in os.walk(game_path):
-                        depth = root[len(str(game_path)):].count(os.sep)
-                        if depth > 5:  # Limit search depth
-                            dirs.clear()
-                            continue
-                        for file in files:
-                            file_lower = file.lower()
-                            # Add ANY exe that might be the game
-                            if file.endswith('.exe'):
-                                # Priority 1: Game client
-                                if any(keyword in file_lower for keyword in ['fortniteclient', 'shipping']):
-                                    fortnite_exe = Path(root) / file
-                                    fortnite_exe_norm = os.path.normpath(str(fortnite_exe)).lower()
-                                    self.exe_map[fortnite_exe_norm] = game.name
-                                # Priority 2: Any exe in FortniteGame/Binaries folder
-                                elif 'fortnitegame' in root.lower() and 'binaries' in root.lower():
-                                    fortnite_exe = Path(root) / file
-                                    fortnite_exe_norm = os.path.normpath(str(fortnite_exe)).lower()
-                                    self.exe_map[fortnite_exe_norm] = game.name
-                except Exception:
-                    pass
-            
-            # Also add the parent directory's other executables for games with multiple EXEs
-            if game.exe_path and os.path.exists(game.exe_path):
-                try:
-                    exe_dir = Path(game.exe_path).parent
-                    for exe in exe_dir.glob("*.exe"):
-                        exe_norm = os.path.normpath(str(exe)).lower()
-                        if exe_norm not in self.exe_map:
-                            # Only add if it's a reasonable game executable (not an installer/uninstaller)
-                            exe_name = exe.stem.lower()
-                            skip_patterns = ['unins', 'install', 'setup', 'crash', 'report']
-                            
-                            # For Marvel Rivals, ONLY accept the shipping exe, NOT launcher
-                            if "marvel rivals" in game.name.lower():
-                                # Must contain BOTH "shipping" AND not contain "launcher"
-                                if 'shipping' not in exe_name:
-                                    continue  # Skip non-shipping executables
-                                if 'launcher' in exe_name:
-                                    continue  # Skip launcher executables
-                            # Only skip launcher for games that aren't Fortnite
-                            elif "fortnite" not in game.name.lower():
-                                skip_patterns.append('launcher')
-                            
-                            if not any(skip in exe_name for skip in skip_patterns):
-                                self.exe_map[exe_norm] = game.name
-                except Exception:
-                    pass
-                
-                if game.platform == "Xbox":
-                    try:
-                        content_path = Path(game.path)
-                        for exe in content_path.glob("*.exe"):
-                            exe_norm = os.path.normpath(str(exe)).lower()
-                            if exe_norm not in self.exe_map:
-                                self.exe_map[exe_norm] = game.name
-                    except Exception:
-                        pass
-        
-    def start(self):
-        self.active = True
-        self.build_exe_map()
-        threading.Thread(target=self._monitor_loop, daemon=True).start()
+            out.append((self.BLIZZARD.get(name.lower(), name), "Battle.net", loc, None))
+        for drive in self.drives():
+            for base in ("", "Program Files (x86)", "Program Files", "Games"):
+                root = os.path.join(drive, base)
+                for sub in listdir(root):
+                    if sub.lower() in self.BLIZZARD and os.path.isdir(os.path.join(root, sub)):
+                        out.append((self.BLIZZARD[sub.lower()], "Battle.net", os.path.join(root, sub), None))
+        return out
 
-    def stop(self):
-        self.active = False
-        self.tracked_pids.clear()
-        self.close_timers.clear()
-
-    def _monitor_loop(self):
-        try:
-            import psutil
-        except Exception:
-            return
-        
-        while self.active:
+    def xbox(self):
+        roots = []
+        for drive in self.drives():
             try:
-                current_pids = set()
-                active_games = set()
-                
-                # Process in smaller batches to reduce memory usage
-                for proc in psutil.process_iter(['pid', 'exe']):
-                    try:
-                        pid = proc.info.get('pid')
-                        exe = proc.info.get('exe')
-                        
-                        if not exe:
-                            continue
-                        
-                        current_pids.add(pid)
-                        try:
-                            norm_exe = os.path.normpath(exe).lower()
-                        except Exception:
-                            continue
-                        
-                        if norm_exe in self.exe_map:
-                            game_name = self.exe_map[norm_exe]
-                            active_games.add(game_name)
-                            if game_name in self.close_timers:
-                                del self.close_timers[game_name]
-                            if pid not in self.tracked_pids:
-                                self.tracked_pids[pid] = game_name
-                                if list(self.tracked_pids.values()).count(game_name) == 1:
-                                    if self.twitch.config.get('enabled'):
-                                        threading.Thread(target=lambda gn=game_name: self.twitch.change_category(gn), daemon=True).start()
-                                    self.status_callback(f"🎮 {game_name} detected!", "#34d399")
-                    except Exception:
-                        pass
-                
-                # Clear process list from memory
-                del proc # type: ignore
-                gc.collect()  # Free memory after process iteration
-
-                closed_pids = set(self.tracked_pids.keys()) - current_pids
-                for pid in closed_pids:
-                    game_name = self.tracked_pids.pop(pid, None)
-                    if game_name:
-                        if game_name not in active_games:
-                            if game_name not in self.close_timers:
-                                self.close_timers[game_name] = time.time()
-
-                current_time = time.time()
-                games_to_close = []
-                for game_name, start_time in list(self.close_timers.items()):
-                    elapsed = current_time - start_time
-                    if elapsed >= 5:
-                        games_to_close.append(game_name)
-
-                for game_name in games_to_close:
-                    del self.close_timers[game_name]
-                    if self.twitch.config.get('enabled'):
-                        threading.Thread(target=lambda: self.twitch.change_category("Just Chatting"), daemon=True).start()
-                    self.status_callback(f"🔴 {game_name} closed", "#fbbf24")
-
-                # Free memory periodically
-                if len(current_pids) % 10 == 0:
-                    gc.collect()
-                
-                time.sleep(4)  # Optimized from 3.5 to 4 seconds to reduce CPU/RAM usage
-            except Exception:
-                time.sleep(4)
-
-# GUI Application
-class GUI:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("Twitch Game Changer")
-
-        # --- Tray logic moved to be persistent ---
-        self.tray_icon = None
-        self.is_minimized_to_tray = False # Flag to know if window is hidden
-        self.app_is_closing = False      # Flag to control tray thread exit
-
-        # Icon set up (window icon)
-        try:
-            icon_path = Path('icon.ico')
-            if icon_path.exists():
-                self.root.iconbitmap(str(icon_path))
-            else:
-                icon_path = Path(os.path.dirname(os.path.abspath(__file__))) / 'icon.ico'
-                if icon_path.exists():
-                    self.root.iconbitmap(str(icon_path))
-        except Exception:
-            pass
-
-        # Window geometry
-        w, h = 1250, 800
-        x = (root.winfo_screenwidth() - w) // 2
-        y = (root.winfo_screenheight() - h) // 2
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-        self.root.minsize(1100, 700)
-        self.root.configure(bg="#0a0e27")
-
-        # Close behavior
-        if TRAY_AVAILABLE:
-            self.root.protocol("WM_DELETE_WINDOW", self.minimize_to_tray)
-            # --- Start the persistent tray icon on launch ---
-            self.start_persistent_tray()
-        else:
-            self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-
-        # Core components
-        self.scanner = GameScanner()
-        self.twitch = TwitchBot()
-        self.monitor = None
-        self.games = []
-        self.filtered = []
-        
-        # Initialize updater
-        self.updater = AutoUpdater(APP_VERSION, GITHUB_REPO, GITHUB_API_URL)
-
-        self.setup_ui()
-        self.root.after(1400, self.load_cache)
-        # Auto-start monitor if Twitch is authenticated (after cache loads)
-        self.root.after(1600, self.auto_start_monitor)
-        # Check for updates after UI loads (non-blocking)
-        self.root.after(2000, self.check_for_updates_background)
-        # Start periodic token refresh checker (every 30 minutes)
-        self.root.after(3000, self.start_token_refresh_checker)
-    
-    def create_rounded_button(self, parent, text, command, bg_color, fg_color="#ffffff", **kwargs):
-        """Create a button with TRUE rounded corners using Canvas"""
-        width = kwargs.get('width', 120)
-        height = kwargs.get('height', 40)
-        corner_radius = 8
-        
-        # Create canvas for rounded button
-        canvas = tk.Canvas(parent, width=width, height=height, 
-                          bg=parent['bg'], highlightthickness=0, cursor="hand2")
-        
-        # Draw rounded rectangle background
-        def round_rectangle(x1, y1, x2, y2, radius, **kwargs):
-            points = [
-                x1+radius, y1,
-                x2-radius, y1,
-                x2, y1,
-                x2, y1+radius,
-                x2, y2-radius,
-                x2, y2,
-                x2-radius, y2,
-                x1+radius, y2,
-                x1, y2,
-                x1, y2-radius,
-                x1, y1+radius,
-                x1, y1
-            ]
-            return canvas.create_polygon(points, smooth=True, **kwargs)
-        
-        # Create rounded background
-        bg_rect = round_rectangle(2, 2, width-2, height-2, corner_radius, 
-                                 fill=bg_color, outline=bg_color)
-        
-        # Create text
-        text_item = canvas.create_text(width//2, height//2, text=text, 
-                                      fill=fg_color, font=("Inter", 10, "bold"))
-        
-        # Hover effects
-        def on_enter(e):
-            active_color = kwargs.get('activebackground', '#2563eb')
-            canvas.itemconfig(bg_rect, fill=active_color, outline=active_color)
-        
-        def on_leave(e):
-            canvas.itemconfig(bg_rect, fill=bg_color, outline=bg_color)
-        
-        def on_click(e):
-            command()
-        
-        canvas.bind("<Enter>", on_enter)
-        canvas.bind("<Leave>", on_leave)
-        canvas.bind("<Button-1>", on_click)
-        
-        return canvas
-
-    def setup_ui(self):
-        # Beautiful UI with modern fonts and rounded styling
-        header = tk.Frame(self.root, bg="#0f1629", height=120)
-        header.pack(fill="x", padx=0, pady=0)
-        header.pack_propagate(False)
-        header_content = tk.Frame(header, bg="#0f1629")
-        header_content.pack(expand=True)
-        title_frame = tk.Frame(header_content, bg="#0f1629")
-        title_frame.pack()
-        tk.Label(title_frame, text="🎮", font=("Segoe UI Emoji", 48), bg="#0f1629", fg="#60a5fa").pack(side="left", padx=(0, 15))
-        title_text = tk.Frame(title_frame, bg="#0f1629")
-        title_text.pack(side="left")
-        tk.Label(title_text, text="Twitch Game Changer", font=("Inter", 32, "bold"), bg="#0f1629", fg="#ffffff").pack(anchor="w")
-        
-        # Version and update button container
-        version_container = tk.Frame(title_text, bg="#0f1629")
-        version_container.pack(anchor="w")
-        tk.Label(version_container, text=f"v{APP_VERSION}", font=("Inter", 11), bg="#0f1629", fg="#6b7280").pack(side="left")
-        self.update_indicator = tk.Label(version_container, text="", font=("Inter", 10, "bold"), bg="#0f1629", fg="#10b981", cursor="hand2")
-        self.update_indicator.pack(side="left", padx=(10, 0))
-        self.update_indicator.bind("<Button-1>", lambda e: self.show_update_dialog())
-        
-        tk.Label(title_text, text="Automatically change your Twitch category when you play", font=("Inter", 11), bg="#0f1629", fg="#6b7280").pack(anchor="w")
-
-        ctrl = tk.Frame(self.root, bg="#0a0e27")
-        ctrl.pack(fill="x", padx=30, pady=20)
-        btn_container = tk.Frame(ctrl, bg="#0a0e27")
-        btn_container.pack(side="left")
-        
-        # Create rounded buttons using canvas
-        scan_btn = self.create_rounded_button(btn_container, "🔍 Scan", self.scan, 
-                                             "#3b82f6", activebackground="#2563eb", 
-                                             width=110, height=42)
-        scan_btn.pack(side="left", padx=5)
-        
-        add_btn = self.create_rounded_button(btn_container, "➕ Add Game", self.add_manual_game,
-                                            "#8b5cf6", activebackground="#7c3aed",
-                                            width=130, height=42)
-        add_btn.pack(side="left", padx=5)
-        
-        twitch_btn = self.create_rounded_button(btn_container, "📡 Twitch", self.twitch_settings,
-                                               "#9146ff", activebackground="#7c3aed",
-                                               width=120, height=42)
-        twitch_btn.pack(side="left", padx=5)
-        
-        excluded_btn = self.create_rounded_button(btn_container, "🗑️ Excluded", self.show_excluded_games,
-                                                 "#1f2937", activebackground="#111827",
-                                                 width=130, height=42)
-        excluded_btn.pack(side="left", padx=5)
-        
-        self.monitor_btn_canvas = self.create_rounded_button(btn_container, "⚪ Monitor", self.toggle_monitor,
-                                                            "#10b981", activebackground="#059669",
-                                                            width=120, height=42)
-        self.monitor_btn_canvas.pack(side="left", padx=5)
-        # Keep reference for text updates
-        self.monitor_btn = self.monitor_btn_canvas
-
-        search_container = tk.Frame(ctrl, bg="#0a0e27")
-        search_container.pack(side="right")
-        
-        # Rounded search box using canvas
-        search_canvas = tk.Canvas(search_container, width=320, height=44, 
-                                 bg="#0a0e27", highlightthickness=0)
-        search_canvas.pack(side="left", padx=(0, 10))
-        
-        # Draw rounded rectangle for search box
-        def round_rectangle(canvas, x1, y1, x2, y2, radius, **kwargs):
-            points = [x1+radius, y1, x2-radius, y1, x2, y1, x2, y1+radius,
-                     x2, y2-radius, x2, y2, x2-radius, y2, x1+radius, y2,
-                     x1, y2, x1, y2-radius, x1, y1+radius, x1, y1]
-            return canvas.create_polygon(points, smooth=True, **kwargs)
-        
-        round_rectangle(search_canvas, 2, 2, 318, 42, 10, fill="#1a1f3a", outline="#1a1f3a")
-        
-        # Add search icon and entry inside canvas window
-        search_inner = tk.Frame(search_canvas, bg="#1a1f3a")
-        search_canvas.create_window(160, 22, window=search_inner)
-        
-        tk.Label(search_inner, text="🔎", font=("Segoe UI Emoji", 12), 
-                bg="#1a1f3a", fg="#6b7280").pack(side="left", padx=(12, 5))
-        self.search_var = tk.StringVar()
-        self.search_var.trace("w", lambda *args: self.filter())
-        search_entry = tk.Entry(search_inner, textvariable=self.search_var, 
-                               font=("Inter", 11), bg="#1a1f3a", fg="#ffffff", 
-                               relief="flat", width=26, borderwidth=0, 
-                               insertbackground="#60a5fa")
-        search_entry.pack(side="left", padx=(0, 12))
-
-        # Rounded filter dropdown using canvas
-        filter_canvas = tk.Canvas(search_container, width=190, height=44,
-                                 bg="#0a0e27", highlightthickness=0)
-        filter_canvas.pack(side="left")
-        
-        round_rectangle(filter_canvas, 2, 2, 188, 42, 10, fill="#1a1f3a", outline="#1a1f3a")
-        
-        # Add filter inside canvas window
-        filter_inner = tk.Frame(filter_canvas, bg="#1a1f3a")
-        filter_canvas.create_window(95, 22, window=filter_inner)
-        
-        self.platform_var = tk.StringVar(value="All Platforms")
-        style = ttk.Style()
-        style.theme_use('clam')
-        style.configure('Modern.TCombobox', fieldbackground='#1a1f3a', background='#1a1f3a', 
-                       foreground='#ffffff', borderwidth=0, arrowcolor='#6b7280', font=("Inter", 10))
-        style.map('Modern.TCombobox', fieldbackground=[('readonly', '#1a1f3a')], 
-                 selectbackground=[('readonly', '#1a1f3a')], selectforeground=[('readonly', '#ffffff')])
-        platform_combo = ttk.Combobox(filter_inner, textvariable=self.platform_var, 
-                                     values=["All Platforms", "Steam", "Epic Games", "GOG", 
-                                            "Riot Games", "Battle.net", "Xbox", "Other"], 
-                                     state="readonly", font=("Inter", 10), width=14, 
-                                     style='Modern.TCombobox')
-        platform_combo.pack(padx=12, pady=2)
-        self.platform_var.trace("w", lambda *args: self.filter())
-
-        self.status = tk.Label(self.root, text="Ready to scan", font=("Inter", 10), bg="#0a0e27", fg="#6b7280", anchor="w", padx=30, pady=8)
-        self.status.pack(fill="x")
-
-        container = tk.Frame(self.root, bg="#0a0e27")
-        container.pack(fill="both", expand=True, padx=30, pady=(0, 20))
-        scrollbar_frame = tk.Frame(container, bg="#0a0e27", width=12)
-        scrollbar_frame.pack(side="right", fill="y", padx=(10, 0))
-        scrollbar = tk.Canvas(scrollbar_frame, bg="#1a1f3a", width=8, highlightthickness=0)
-        scrollbar.pack(fill="y", expand=True)
-        self.canvas = tk.Canvas(container, bg="#0a0e27", highlightthickness=0)
-        self.canvas.pack(side="left", fill="both", expand=True)
-        def on_configure(event):
-            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-        self.games_frame = tk.Frame(self.canvas, bg="#0a0e27")
-        self.canvas_window = self.canvas.create_window((0, 0), window=self.games_frame, anchor="nw")
-        self.games_frame.bind("<Configure>", on_configure)
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self.canvas_window, width=e.width))
-        def _on_mousewheel(event):
-            self.canvas.yview_scroll(int(-1*(event.delta/120)), "units")
-        self.canvas.bind_all("<MouseWheel>", _on_mousewheel)
-
-    # ---------- scanning / UI helpers ----------
-    def scan(self):
-        self.status.config(text="🔄 Scanning all drives for games...", fg="#60a5fa")
-        self.root.update()
-        threading.Thread(target=self._do_scan, daemon=True).start()
-
-    def _do_scan(self):
-        # Preserve manually added games (those with "Other" platform)
-        manual_games = [g for g in self.games if g.platform == "Other"]
-        
-        # Scan for new games
-        scanned_games = self.scanner.scan_all()
-        
-        # Merge manual games with scanned games (avoid duplicates by name)
-        scanned_names = {g.name.lower() for g in scanned_games}
-        for manual_game in manual_games:
-            if manual_game.name.lower() not in scanned_names:
-                scanned_games.append(manual_game)
-        
-        self.games = scanned_games
-        self.save_cache()
-        gc.collect()
-        self.root.after(0, self._finish_scan)
-
-    def _finish_scan(self):
-        self.filtered = self.games.copy()
-        manual_count = len([g for g in self.games if g.platform == "Other"])
-        if manual_count > 0:
-            self.status.config(text=f"✅ Found {len(self.games)} games ({manual_count} manually added)", fg="#10b981")
-        else:
-            self.status.config(text=f"✅ Found {len(self.games)} games across all platforms", fg="#10b981")
-        self.display()
-        # Auto-start monitor after scan if Twitch is authenticated
-        self.root.after(500, self.auto_start_monitor)
-
-    def filter(self):
-        search = self.search_var.get().lower().strip()
-        platform = self.platform_var.get()
-        
-        # If no games loaded yet, show a helpful message
-        if not self.games:
-            self.status.config(text="⚠️ No games loaded - please scan first!", fg="#f59e0b")
-            self.filtered = []
-            self.display()
-            return
-        
-        # Apply filters
-        self.filtered = [g for g in self.games if search in g.name.lower() and (platform == "All Platforms" or g.platform == platform)]
-        
-        # Update status with search results
-        if search or platform != "All Platforms":
-            total = len(self.games)
-            found = len(self.filtered)
-            if found == 0:
-                self.status.config(text=f"🔍 No games match your search (0/{total})", fg="#f59e0b")
-            else:
-                self.status.config(text=f"🔍 Showing {found} of {total} games", fg="#60a5fa")
-        else:
-            self.status.config(text=f"✅ Showing all {len(self.games)} games", fg="#10b981")
-        
-        self.display()
-
-    def display(self):
-        # Clear existing widgets
-        for w in self.games_frame.winfo_children():
-            w.destroy()
-        gc.collect()  # Free memory from destroyed widgets
-        
-        if not self.filtered:
-            empty_frame = tk.Frame(self.games_frame, bg="#0a0e27")
-            empty_frame.pack(expand=True, fill="both", pady=100)
-            tk.Label(empty_frame, text="📂", font=("Segoe UI Emoji", 64), bg="#0a0e27", fg="#374151").pack()
-            tk.Label(empty_frame, text="No games found", font=("Inter", 16, "bold"), bg="#0a0e27", fg="#6b7280").pack(pady=(10, 5))
-            tk.Label(empty_frame, text="Click 'Scan' to discover your games", font=("Inter", 11), bg="#0a0e27", fg="#4b5563").pack()
-            return
-        colors = {"Steam": "#1b2838", "Epic Games": "#000000", "GOG": "#86328a", "EA/Origin": "#f56300", "Riot Games": "#d13639", "Xbox": "#107c10", "Battle.net": "#148eff"}
-        for game in self.filtered:
-            # Create canvas for rounded card
-            card_container = tk.Frame(self.games_frame, bg="#0a0e27")
-            card_container.pack(fill="x", pady=6)
-            
-            # Get card width dynamically
-            card_width = 1150  # Approximate width
-            card_height = 80
-            
-            # Create canvas for rounded rectangle
-            card_canvas = tk.Canvas(card_container, width=card_width, height=card_height,
-                                   bg="#0a0e27", highlightthickness=0)
-            card_canvas.pack(fill="x", padx=2)
-            
-            # Draw rounded rectangle
-            def round_rectangle(canvas, x1, y1, x2, y2, radius, **kwargs):
-                points = [x1+radius, y1, x2-radius, y1, x2, y1, x2, y1+radius,
-                         x2, y2-radius, x2, y2, x2-radius, y2, x1+radius, y2,
-                         x1, y2, x1, y2-radius, x1, y1+radius, x1, y1]
-                return canvas.create_polygon(points, smooth=True, **kwargs)
-            
-            # Background with rounded corners
-            round_rectangle(card_canvas, 4, 2, card_width-4, card_height-2, 12, 
-                          fill="#151b2e", outline="#151b2e")
-            
-            # Accent bar (rounded on left side)
-            accent_color = colors.get(game.platform, "#4b5563")
-            card_canvas.create_rectangle(6, 6, 12, card_height-6, 
-                                        fill=accent_color, outline=accent_color)
-            
-            # Create frame inside canvas for content
-            content_frame = tk.Frame(card_canvas, bg="#151b2e")
-            card_canvas.create_window(580, card_height//2, window=content_frame, width=card_width-100)
-            
-            # Content layout
-            content_left = tk.Frame(content_frame, bg="#151b2e")
-            content_left.pack(side="left", fill="both", expand=True, padx=(30, 20))
-            
-            # Game name with Inter font
-            tk.Label(content_left, text=game.name, font=("Inter", 13, "bold"), 
-                    bg="#151b2e", fg="#f3f4f6", anchor="w").pack(anchor="w", pady=(10, 4))
-            
-            # Platform badge(s) with rounded corners - supports multiple platforms
-            # Handle multiple platforms (e.g., "Epic Games + Loading Bay + Steam")
-            platforms = game.platform.split(" + ") if " + " in game.platform else [game.platform]
-            
-            # Container for badges
-            badge_container = tk.Frame(content_left, bg="#151b2e")
-            badge_container.pack(anchor="w", pady=(0, 10))
-            
-            for idx, platform in enumerate(platforms):
-                # Determine badge width based on text length
-                badge_width = max(70, len(platform) * 8 + 20)
-                
-                badge_canvas = tk.Canvas(badge_container, width=badge_width, height=24, 
-                                       bg="#151b2e", highlightthickness=0)
-                badge_canvas.pack(side="left", padx=(0, 6) if idx < len(platforms) - 1 else 0)
-                
-                badge_color = colors.get(platform, "#4b5563")
-                round_rectangle(badge_canvas, 0, 0, badge_width-2, 22, 6, 
-                              fill=badge_color, outline=badge_color)
-                badge_canvas.create_text(badge_width//2, 11, text=platform, fill="#ffffff", 
-                                       font=("Inter", 8, "bold"))
-            
-            # Remove button with rounded corners
-            remove_canvas = tk.Canvas(content_frame, width=50, height=40, 
-                                    bg="#151b2e", highlightthickness=0, cursor="hand2")
-            remove_canvas.pack(side="right", padx=20)
-            
-            # Draw rounded remove button
-            remove_bg = round_rectangle(remove_canvas, 2, 4, 48, 36, 8, 
-                                      fill="#ef4444", outline="#ef4444")
-            remove_text = remove_canvas.create_text(25, 20, text="✕", fill="#ffffff", 
-                                                   font=("Inter", 12, "bold"))
-            
-            # Hover effects for remove button
-            def make_hover_handlers(canvas, bg_id):
-                def on_enter(e):
-                    canvas.itemconfig(bg_id, fill="#dc2626", outline="#dc2626")
-                def on_leave(e):
-                    canvas.itemconfig(bg_id, fill="#ef4444", outline="#ef4444")
-                def on_click(e, g=game):
-                    self.remove(g)
-                return on_enter, on_leave, on_click
-            
-            enter, leave, click = make_hover_handlers(remove_canvas, remove_bg)
-            remove_canvas.bind("<Enter>", enter)
-            remove_canvas.bind("<Leave>", leave)
-            remove_canvas.bind("<Button-1>", click)
-
-    def remove(self, game):
-        if messagebox.askyesno("Remove Game", f"Remove '{game.name}' from library?"):
-            self.scanner.exclude(game.name)
-            self.games = [g for g in self.games if g.name != game.name]
-            self.filtered = [g for g in self.filtered if g.name != game.name]
-            self.save_cache()
-            self.display()
-            self.status.config(text=f"❌ Removed {game.name}", fg="#f59e0b")
-
-    def update_monitor_button(self, text, bg_color):
-        """Update the monitor canvas button"""
-        # Clear and redraw the canvas button
-        self.monitor_btn_canvas.delete("all")
-        width = 120
-        height = 42
-        corner_radius = 8
-        
-        # Draw rounded rectangle
-        def round_rectangle(x1, y1, x2, y2, radius, **kwargs):
-            points = [x1+radius, y1, x2-radius, y1, x2, y1, x2, y1+radius,
-                     x2, y2-radius, x2, y2, x2-radius, y2, x1+radius, y2,
-                     x1, y2, x1, y2-radius, x1, y1+radius, x1, y1]
-            return self.monitor_btn_canvas.create_polygon(points, smooth=True, **kwargs)
-        
-        round_rectangle(2, 2, width-2, height-2, corner_radius, fill=bg_color, outline=bg_color)
-        self.monitor_btn_canvas.create_text(width//2, height//2, text=text, 
-                                           fill="#ffffff", font=("Inter", 10, "bold"))
-    
-    def toggle_monitor(self):
-        if self.monitor and self.monitor.active:
-            self.monitor.stop()
-            self.monitor = None
-            self.update_monitor_button("⚪ Monitor", "#10b981")
-            self.status.config(text="Monitor stopped", fg="#6b7280")
-        else:
-            if not self.games:
-                messagebox.showwarning("No Games", "Please scan for games first!")
-                return
-            self.monitor = GameMonitor(self.games, self.twitch, self.update_status)
-            self.monitor.start()
-            self.update_monitor_button("🟢 Active", "#ef4444")
-            self.status.config(text="🔴 Monitoring active - detecting game launches", fg="#10b981")
-    
-    def auto_start_monitor(self):
-        """Automatically start monitor if Twitch is authenticated and games are loaded"""
-        # Only auto-start if:
-        # 1. Twitch is authenticated and enabled
-        # 2. Games have been loaded (from cache or scan)
-        # 3. Monitor is not already running
-        if self.twitch.is_authenticated() and self.games and not (self.monitor and self.monitor.active):
-            try:
-                self.monitor = GameMonitor(self.games, self.twitch, self.update_status)
-                self.monitor.start()
-                self.update_monitor_button("🟢 Active", "#ef4444")
-                
-                # Show different message based on startup mode
-                if STARTUP_MODE:
-                    self.status.config(text="✅ Auto-monitoring started (Twitch authenticated)", fg="#10b981")
-                else:
-                    self.status.config(text="✅ Auto-monitoring started - Twitch is ready!", fg="#10b981")
-            except Exception as e:
-                # Silently fail if auto-start doesn't work
+                with open(os.path.join(drive, ".GamingRoot"), "rb") as f:
+                    data = f.read()
+                if data[:4] == b"RGBX":
+                    for rel in data[8:].decode("utf-16-le", "ignore").split("\x00"):
+                        rel = rel.strip().lstrip("\\/")
+                        if rel:
+                            roots.append(os.path.join(drive, rel))
+            except OSError:
                 pass
+            for rel in ("XboxGames", "Xbox Games", "Xbox", os.path.join("Games", "Xbox")):
+                roots.append(os.path.join(drive, rel))
+        out, seen = [], set()
+        for root in roots:
+            if npath(root) in seen or not os.path.isdir(root):
+                continue
+            seen.add(npath(root))
+            for sub in listdir(root):
+                content = os.path.join(root, sub, "Content")
+                if not os.path.isdir(content):
+                    continue
+                cfg = read_text(os.path.join(content, "MicrosoftGame.config"))
+                name, exe = sub, None
+                m = re.search(r'DefaultDisplayName\s*=\s*"([^"]+)"', cfg)
+                if m and not m.group(1).lower().startswith("ms-resource"):
+                    name = m.group(1)
+                m = re.search(r'<Executable\b[^>]*\bName\s*=\s*"([^"]+)"', cfg)
+                if m:
+                    exe = os.path.join(content, m.group(1))
+                out.append((name, "Xbox", content, exe))
+        return out
 
-    def update_status(self, text, color):
-        self.root.after(0, lambda: self.status.config(text=text, fg=color))
+    def ea(self):
+        out = []
+        skip = ("ea app", "ea desktop", "origin", "ea")
+        for e in self.uninstall():
+            if "electronic arts" not in (e.get("Publisher") or "").lower():
+                continue
+            name, loc = clean_name(e.get("DisplayName")), _strip(e.get("InstallLocation"))
+            if not name or name.lower() in skip or name.lower().startswith("ea app") or not loc or not os.path.isdir(loc):
+                continue
+            out.append((name, "EA", loc, None))
+        return out
 
-    # ---------- Twitch settings UI ----------
-    def twitch_settings(self):
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Twitch Settings")
-        dialog.geometry("550x450")
-        dialog.configure(bg="#0f1629")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        tk.Label(dialog, text="📡 Twitch Integration", font=("Inter", 18, "bold"), bg="#0f1629", fg="#60a5fa").pack(pady=20)
-        tk.Label(dialog, text="Automatically changes your stream category when you launch games", font=("Inter", 10), bg="#0f1629", fg="#9ca3af", justify="center", wraplength=450).pack(pady=10)
-        
-        # Perpetual auth notice
-        info_frame = tk.Frame(dialog, bg="#1a1f3a")
-        info_frame.pack(pady=15, padx=40, fill="x")
-        tk.Label(info_frame, text="🔐 Authenticate Once - Works Forever!", font=("Inter", 11, "bold"), bg="#1a1f3a", fg="#10b981").pack(pady=8)
-        tk.Label(info_frame, text="Your authentication will never expire!\nTokens refresh automatically every 2-3 hours.", font=("Inter", 9), bg="#1a1f3a", fg="#9ca3af", justify="center").pack(pady=(0, 8))
-        
-        form = tk.Frame(dialog, bg="#0f1629")
-        form.pack(pady=20, padx=40)
-        tk.Label(form, text="Channel Name:", bg="#0f1629", fg="#ffffff", font=("Inter", 11)).grid(row=0, column=0, sticky="w", pady=15)
-        channel_entry = tk.Entry(form, font=("Inter", 11), bg="#1a1f3a", fg="#ffffff", width=30, borderwidth=0, relief="flat")
-        channel_entry.grid(row=0, column=1, pady=15, ipady=8, padx=10)
-        channel_entry.insert(0, self.twitch.config.get('channel_name', ''))
-        enabled_var = tk.BooleanVar(value=self.twitch.config.get('enabled', False))
-        tk.Checkbutton(form, text="Enable automatic category changes", variable=enabled_var, font=("Inter", 10), bg="#0f1629", fg="#ffffff", selectcolor="#1a1f3a", activebackground="#0f1629", activeforeground="#ffffff").grid(row=1, column=0, columnspan=2, pady=15)
-        btn_frame = tk.Frame(dialog, bg="#0f1629")
-        btn_frame.pack(pady=20)
+    def ubisoft(self):
+        out = []
+        names = {e["_key"].lower(): e.get("DisplayName") for e in self.uninstall()}
+        base = r"SOFTWARE\Ubisoft\Launcher\Installs"
+        for sub in reg_subkeys(winreg.HKEY_LOCAL_MACHINE, base, winreg.KEY_WOW64_32KEY):
+            d = _strip(reg_value(winreg.HKEY_LOCAL_MACHINE, base + "\\" + sub, "InstallDir", winreg.KEY_WOW64_32KEY))
+            if not d or not os.path.isdir(d):
+                continue
+            name = names.get(f"uplay install {sub}".lower()) or os.path.basename(os.path.normpath(d))
+            out.append((name, "Ubisoft", os.path.normpath(d), None))
+        return out
 
-        def authenticate():
-            channel = channel_entry.get().strip()
-            # Channel name is optional - it will be fetched automatically from Twitch!
-            # Just use placeholder if empty
-            if not channel:
-                channel = "authenticating"  # Temporary placeholder
-            
-            self.twitch.update_config(channel, True)
-            auth_btn.config(text="Authenticating...", state="disabled")
-            dialog.update()
-            
-            def do_auth():
-                # Authenticate first, then get user info (which includes channel name)
-                ok = self.twitch.authenticate() and self.twitch.get_user_id()
-                self.root.after(0, lambda: auth_btn.config(text="🔐 Authenticate", state="normal"))
-                
-                if ok:
-                    # Update the channel entry with the fetched channel name
-                    fetched_channel = self.twitch.config.get('channel_name', '')
-                    if fetched_channel and fetched_channel != "authenticating":
-                        channel_entry.delete(0, tk.END)
-                        channel_entry.insert(0, fetched_channel)
-                    
-                    dialog.destroy()
-                    self.root.after(0, lambda: messagebox.showinfo(
-                        "Success", 
-                        f"✅ Authenticated successfully!\n\nChannel: {fetched_channel}\n\nYour tokens will refresh automatically every 2-3 hours.\nYou'll never need to re-authenticate! 🎉"
-                    ))
-                else:
-                    self.root.after(0, lambda: messagebox.showerror(
-                        "Failed", 
-                        "❌ Authentication failed!\n\nPlease try again.\n"
-                    ))
 
-            threading.Thread(target=do_auth, daemon=True).start()
+def steam_root():
+    if not IS_WIN:
+        return None
+    for hive, path, val, view in ((winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath", 0),
+                                  (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath", winreg.KEY_WOW64_32KEY),
+                                  (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath", winreg.KEY_WOW64_64KEY)):
+        v = reg_value(hive, path, val, view)
+        if v and os.path.isdir(v):
+            return v
+    return next((p for p in (r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam") if os.path.isdir(p)), None)
 
-        auth_btn = tk.Button(btn_frame, text="🔐 Authenticate", command=authenticate, font=("Inter", 11, "bold"), bg="#9146ff", fg="#ffffff", relief="flat", padx=25, pady=10, cursor="hand2", borderwidth=0)
-        auth_btn.pack(side="left", padx=5)
 
-        def save():
-            self.twitch.update_config(channel_entry.get().strip(), enabled_var.get())
-            dialog.destroy()
+def steam_appid(game):
+    """Find a Steam game's app id from its install folder (steamapps/common/<dir>)."""
+    for d in game.dirs:
+        p = Path(d)
+        if p.parent.name.lower() == "common" and p.parent.parent.name.lower() == "steamapps":
+            apps = str(p.parent.parent)
+            for fn in listdir(apps):
+                if fn.startswith("appmanifest_") and fn.endswith(".acf"):
+                    txt = read_text(os.path.join(apps, fn))
+                    if (_vdf_field(txt, "installdir") or "").lower() == p.name.lower():
+                        return _vdf_field(txt, "appid") or fn[12:-4]
+    return None
 
-        tk.Button(btn_frame, text="💾 Save", command=save, font=("Inter", 11, "bold"), bg="#3b82f6", fg="#ffffff", relief="flat", padx=30, pady=10, cursor="hand2", borderwidth=0).pack(side="left", padx=5)
-        tk.Button(btn_frame, text="Cancel", command=dialog.destroy, font=("Inter", 11), bg="#374151", fg="#ffffff", relief="flat", padx=30, pady=10, cursor="hand2", borderwidth=0).pack(side="left", padx=5)
-        tk.Label(dialog, text="💡 Channel name is optional - it will be fetched automatically!", font=("Inter", 9), bg="#0f1629", fg="#6b7280").pack(pady=(0, 10))
 
-    def add_manual_game(self):
-        """Manual game adder dialog"""
-        from tkinter import filedialog
-        
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Add Game Manually")
-        dialog.geometry("600x400")
-        dialog.resizable(False, False)  # Disable resizing
-        dialog.configure(bg="#0f1629")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        
-        tk.Label(dialog, text="➕ Add Game Manually", font=("Segoe UI", 18, "bold"), bg="#0f1629", fg="#8b5cf6").pack(pady=20)
-        tk.Label(dialog, text="Add a game that wasn't detected by the automatic scan", font=("Segoe UI", 10), bg="#0f1629", fg="#9ca3af", justify="center", wraplength=450).pack(pady=10)
-        
-        form = tk.Frame(dialog, bg="#0f1629")
-        form.pack(pady=20, padx=40)
-        
-        # Game name input
-        tk.Label(form, text="Game Name:", bg="#0f1629", fg="#ffffff", font=("Segoe UI", 11)).grid(row=0, column=0, sticky="w", pady=15)
-        name_entry = tk.Entry(form, font=("Segoe UI", 11), bg="#1a1f3a", fg="#ffffff", width=30, borderwidth=0, relief="flat")
-        name_entry.grid(row=0, column=1, pady=15, ipady=8, padx=10)
-        
-        # Game folder input
-        tk.Label(form, text="Game Folder:", bg="#0f1629", fg="#ffffff", font=("Segoe UI", 11)).grid(row=1, column=0, sticky="w", pady=15)
-        folder_frame = tk.Frame(form, bg="#0f1629")
-        folder_frame.grid(row=1, column=1, pady=15)
-        
-        folder_var = tk.StringVar()
-        folder_entry = tk.Entry(folder_frame, textvariable=folder_var, font=("Segoe UI", 10), bg="#1a1f3a", fg="#ffffff", borderwidth=0, relief="flat", state="readonly", width=28)
-        folder_entry.pack(side="left", ipady=8, padx=(0, 5))
-        
-        def browse_folder():
-            folder = filedialog.askdirectory(title="Select Game Folder")
-            if folder:
-                folder_var.set(folder)
-        
-        tk.Button(folder_frame, text="Browse", command=browse_folder, font=("Segoe UI", 9, "bold"), bg="#3b82f6", fg="#ffffff", relief="flat", padx=15, pady=6, cursor="hand2", borderwidth=0).pack(side="right")
-        
-        btn_frame = tk.Frame(dialog, bg="#0f1629")
-        btn_frame.pack(pady=20)
-        
-        def add_game():
-            name = name_entry.get().strip()
-            folder = folder_var.get().strip()
-            
-            if not name:
-                messagebox.showwarning("Missing Info", "Please enter a game name!")
-                return
-            
-            if not folder:
-                messagebox.showwarning("Missing Info", "Please select a game folder!")
-                return
-            
-            if not os.path.exists(folder):
-                messagebox.showerror("Invalid Folder", "The selected folder doesn't exist!")
-                return
-            
-            # Look for .exe files in the folder
-            exe_found = None
-            try:
-                folder_path = Path(folder)
-                skip_patterns = ['unins', 'install', 'setup', 'crash', 'report', 'redist', 'dotnet', 'directx', 'vcredist', 'unity', 'unreal']
-                
-                # First check root folder
-                exes = [e for e in folder_path.glob("*.exe") if not any(skip in e.stem.lower() for skip in skip_patterns)]
-                if exes:
-                    exe_found = exes[0]
-                else:
-                    # Search subdirectories (max depth 3)
-                    for root, dirs, files in os.walk(folder_path):
-                        depth = root[len(str(folder_path)):].count(os.sep)
-                        if depth > 3:
-                            dirs.clear()
-                            continue
-                        exe_files = [f for f in files if f.endswith('.exe') and not any(skip in f.lower() for skip in skip_patterns)]
-                        if exe_files:
-                            exe_found = Path(root) / exe_files[0]
-                            break
-            except Exception:
-                pass
-            
-            # Add the game with "Other" category
-            new_game = Game(name, folder, "Other", str(exe_found) if exe_found else "")
-            self.games.append(new_game)
-            self.filtered.append(new_game)
-            self.save_cache()
-            self.display()
-            
-            # Update monitor if active
-            if self.monitor and self.monitor.active:
-                self.monitor.games = self.games
-                self.monitor.build_exe_map()
-            
-            self.status.config(text=f"✅ Added '{name}' to your library", fg="#10b981")
-            dialog.destroy()
-        
-        tk.Button(btn_frame, text="➕ Add Game", command=add_game, font=("Segoe UI", 11, "bold"), bg="#8b5cf6", fg="#ffffff", relief="flat", padx=25, pady=10, cursor="hand2", borderwidth=0).pack(side="left", padx=5)
-        tk.Button(btn_frame, text="Cancel", command=dialog.destroy, font=("Segoe UI", 11), bg="#374151", fg="#ffffff", relief="flat", padx=30, pady=10, cursor="hand2", borderwidth=0).pack(side="left", padx=5)
+def _vdf_field(txt, key):
+    m = re.search(r'"%s"\s+"((?:[^"\\]|\\.)*)"' % key, txt, re.I)
+    return m.group(1).replace('\\"', '"').replace("\\\\", "\\") if m else None
 
-    def show_excluded_games(self):
-        excluded_list = self.scanner.get_excluded_list()
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Excluded Games")
-        dialog.geometry("600x500")
-        dialog.configure(bg="#0f1629")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        tk.Label(dialog, text="🗑️ Excluded Games", font=("Segoe UI", 18, "bold"), bg="#0f1629", fg="#ef4444").pack(pady=20)
-        if not excluded_list:
-            tk.Label(dialog, text="No excluded games", font=("Segoe UI", 12), bg="#0f1629", fg="#6b7280").pack(pady=50)
-            tk.Button(dialog, text="Close", command=dialog.destroy, font=("Segoe UI", 11, "bold"), bg="#374151", fg="#ffffff", relief="flat", padx=30, pady=10, cursor="hand2", borderwidth=0).pack(pady=20)
-            return
-        tk.Label(dialog, text=f"These games were removed from your library ({len(excluded_list)} total)", font=("Segoe UI", 10), bg="#0f1629", fg="#9ca3af", wraplength=500).pack(pady=(0, 15))
-        list_container = tk.Frame(dialog, bg="#0f1629")
-        list_container.pack(fill="both", expand=True, padx=30, pady=(0, 20))
-        canvas = tk.Canvas(list_container, bg="#1a1f3a", highlightthickness=0)
-        scrollbar = tk.Scrollbar(list_container, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas, bg="#1a1f3a")
-        scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        for game_name in excluded_list:
-            item_frame = tk.Frame(scrollable_frame, bg="#151b2e", highlightthickness=1, highlightbackground="#2a2f4a")
-            item_frame.pack(fill="x", padx=10, pady=5)
-            tk.Label(item_frame, text=game_name, font=("Segoe UI", 11), bg="#151b2e", fg="#f3f4f6", anchor="w").pack(side="left", padx=15, pady=12)
-            def restore_game(name=game_name):
-                if messagebox.askyesno("Restore Game", f"Restore '{name}' to your library?\n\nYou'll need to rescan to see it."):
-                    if self.scanner.unexclude(name):
-                        self.status.config(text=f"✅ Restored {name} - please rescan", fg="#10b981")
-                        dialog.destroy()
-                        self.show_excluded_games()
-            tk.Button(item_frame, text="↩️ Restore", command=restore_game, font=("Segoe UI", 9, "bold"), bg="#10b981", fg="#ffffff", activebackground="#059669", relief="flat", padx=15, pady=6, cursor="hand2", borderwidth=0).pack(side="right", padx=10)
-        tk.Button(dialog, text="Close", command=dialog.destroy, font=("Segoe UI", 11, "bold"), bg="#374151", fg="#ffffff", relief="flat", padx=30, pady=10, cursor="hand2", borderwidth=0).pack(pady=(0, 20))
 
-    def save_cache(self):
+def merge_games(raw, excluded):
+    """Combine scan results; the same game on several launchers becomes one entry."""
+    games = {}
+    for name, platform, d, exe in raw:
+        name = clean_name(name)
+        if not name or name_key(name) in excluded:
+            continue
+        if d and not is_specific_dir(d):
+            d = None
+        if not d and not exe:
+            continue
+        g = games.setdefault(name_key(name), Game(name))
+        g.add(platform, d, exe)
+    return sorted(games.values(), key=lambda g: g.name.lower())
+
+
+# ----------------------------------------------------------------------------
+# Process listing (ctypes on Windows, /proc elsewhere - no psutil needed)
+# ----------------------------------------------------------------------------
+if IS_WIN:
+    _pk32 = ctypes.WinDLL("kernel32")
+    _pk32.K32EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    _pk32.K32EnumProcesses.restype = wintypes.BOOL
+    _pk32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _pk32.OpenProcess.restype = wintypes.HANDLE
+    _pk32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+    _pk32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _pk32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _pk32.CloseHandle.restype = wintypes.BOOL
+
+    def list_pids():
+        n = 2048
+        while True:
+            arr = (wintypes.DWORD * n)()
+            got = wintypes.DWORD()
+            if not _pk32.K32EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(got)):
+                return []
+            count = got.value // ctypes.sizeof(wintypes.DWORD)
+            if count < n:
+                return arr[:count]
+            n *= 2
+
+    def process_exe(pid):
+        if pid in (0, 4):
+            return None
+        h = _pk32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
         try:
-            # Include alt_paths for multi-platform games
-            data = [
-                {
-                    'name': g.name, 
-                    'path': g.path, 
-                    'platform': g.platform, 
-                    'exe_path': g.exe_path,
-                    'alt_paths': g.alt_paths if hasattr(g, 'alt_paths') else []
-                } 
-                for g in self.games
-            ]
-            with open(GAMES_CACHE_FILE, 'w') as f:
-                json.dump(data, f, indent=2)
-        except Exception:
-            pass
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if _pk32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value
+            return None
+        finally:
+            _pk32.CloseHandle(h)
+else:
+    def list_pids():
+        return [int(p) for p in listdir("/proc") if p.isdigit()]
 
-    def load_cache(self):
+    def process_exe(pid):
         try:
-            if GAMES_CACHE_FILE.exists():
-                with open(GAMES_CACHE_FILE, 'r') as f:
-                    data = json.load(f)
-                    # Load games with alt_paths for multi-platform support
-                    self.games = [
-                        Game(
-                            g['name'], 
-                            g['path'], 
-                            g['platform'], 
-                            g.get('exe_path', ''),
-                            g.get('alt_paths', [])  # ✅ Load alternate paths!
-                        ) 
-                        for g in data
-                    ]
-                    self.filtered = self.games.copy()
-                    if self.games:
-                        self.display()
-                        self.status.config(text=f"✅ Loaded {len(self.games)} games from cache", fg="#10b981")
-        except Exception:
-            pass
-
-    # ---------- tray / icon (MODIFIED FOR PERSISTENT TRAY) ----------
-    def create_tray_icon_image(self):
-        """Always use the real icon.ico for the tray icon."""
-        try:
-            from PIL import Image
-            icon_path = Path("icon.ico")
-            if not icon_path.exists():
-                icon_path = Path(os.path.dirname(os.path.abspath(__file__))) / "icon.ico"
-            if icon_path.exists():
-                image = Image.open(icon_path).convert("RGBA")
-                image = image.resize((32, 32), Image.LANCZOS)  # type: ignore
-                return image
-            else:
-                return None
-        except Exception:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
             return None
 
-    def start_persistent_tray(self):
-        """Creates and runs the persistent tray icon in a thread."""
-        if not TRAY_AVAILABLE or pystray is None or item is None:
+
+# ----------------------------------------------------------------------------
+# Game monitor
+# ----------------------------------------------------------------------------
+class Monitor:
+    """Watches running processes. Only *new* processes are inspected each tick, so the
+    loop costs almost nothing even when it runs all day."""
+    INTERVAL = 3.0       # seconds between checks
+    GRACE = 6.0          # seconds a game must be gone before we call it closed
+    FLUSH_EVERY = 20     # re-inspect every process once a minute (handles PID reuse)
+    IGNORE = re.compile(r"^unins|uninstall|crash(report|handler|pad|sender|_?reporter)|bugreport|errorreport|"
+                        r"^setup|installer|redist|prereq|dxsetup|launcher|updater|patcher|webhelper|"
+                        r"easyanticheat|battleye|^beservice|cefprocess|cefsharp|webview|dotnet", re.I)
+
+    def __init__(self, post):
+        self.post = post
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self.dirs, self.exes, self.known = [], {}, {}
+        self.pid_game = {}
+        self.running = {}        # game name -> first seen
+        self.current = None
+        self._empty_since = None
+        self._last_names = None
+
+    @property
+    def active(self):
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+
+    def set_games(self, games, excluded_keys):
+        dirs, exes = [], {}
+        for g in games:
+            for d in g.dirs:
+                dirs.append((npath(d).rstrip("\\/") + os.sep, g.name))
+            for e in g.exes:
+                exes[npath(e)] = g.name
+        dirs.sort(key=lambda t: -len(t[0]))
+        library = {name_key(g.name): g.name for g in games}
+        known = {}
+        for exe, title in KNOWN_EXES.items():
+            k = name_key(title)
+            if k not in excluded_keys:
+                known[exe] = library.get(k, title)
+        with self._lock:
+            self.dirs, self.exes, self.known = dirs, exes, known
+            self.pid_game = {}
+
+    def match(self, exe):
+        n = npath(exe)
+        base = os.path.basename(exe).lower()
+        if n in self.exes:
+            return self.exes[n]
+        if self.IGNORE.search(base):
+            return None
+        for prefix, name in self.dirs:
+            if n.startswith(prefix):
+                return name
+        return self.known.get(base)
+
+    def start(self):
+        if self.active:
             return
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, args=(self._stop,), daemon=True)
+        self._thread.start()
 
-        image = self.create_tray_icon_image()
-        menu = pystray.Menu(
-            item('Show', self.show_window, default=True),
-            item('Monitor Status', self.show_monitor_status),
-            pystray.Menu.SEPARATOR,
-            item('Exit', self.quit_app)
-        )
-        
-        try:
-            self.tray_icon = pystray.Icon("twitch_game_changer", image, "Twitch Game Changer", menu)
-        except Exception:
-            self.tray_icon = pystray.Icon("twitch_game_changer", None, "Twitch Game Changer", menu)
+    def stop(self):
+        self._stop.set()
+        with self._lock:
+            self.pid_game = {}
+        self.running = {}
+        self._last_names = None
+        if self.current is not None:
+            self.current = None
 
-        def start_tray_loop():
-            # keep trying to run the tray icon; if run() exits due to Explorer restart, recreate & rerun
-            while not self.app_is_closing:
-                try:
-                    # run will block until stop(); if system explorer restarts it may raise/exit
-                    self.tray_icon.run() # type: ignore
-                    # if run returns normally (stop called), break
-                    break
-                except Exception:
-                    # short pause and recreate the icon object if app is not closing
-                    time.sleep(1.0)
-                    if self.app_is_closing:
-                        break
-                    try:
-                        image2 = self.create_tray_icon_image()
-                        self.tray_icon = pystray.Icon("twitch_game_changer", image2, "Twitch Game Changer", menu) # type: ignore
-                    except Exception:
-                        # if recreation fails, sleep and retry
-                        time.sleep(1.0)
-                        continue
-
-        threading.Thread(target=start_tray_loop, daemon=True).start()
-
-    def minimize_to_tray(self):
-        """Hides the window. Called by WM_DELETE_WINDOW."""
-        self.is_minimized_to_tray = True
-        self.root.withdraw()
-
-    def show_window(self, icon=None, item=None):
-        """Shows the window. Called by tray icon menu."""
-        self.is_minimized_to_tray = False
-        # --- No longer stops the icon ---
-        self.root.after(0, self.root.deiconify)
-        self.root.after(0, self.root.lift)
-        self.root.after(0, self.root.focus_force)
-
-    def show_monitor_status(self, icon=None, item=None):
-        if self.monitor and self.monitor.active:
-            status = "🟢 Monitor is ACTIVE\nDetecting game launches..."
-        else:
-            status = "⚪ Monitor is INACTIVE\nGames are not being tracked"
-        def show_msg():
-            messagebox.showinfo("Monitor Status", status)
-        self.root.after(0, show_msg)
-
-    def quit_app(self, icon=None, item=None):
-        """Cleanly exits the entire application."""
-        self.app_is_closing = True # Signal tray thread to exit
-        
-        try:
-            if self.monitor and self.monitor.active:
-                self.monitor.stop()
-        except Exception:
-            pass
-        
-        try:
-            if self.tray_icon:
-                self.tray_icon.stop()
-        except Exception:
-            pass
-        
-        self.root.after(0, self.root.destroy)
-
-    def check_for_updates_background(self):
-        """Check for updates in background without blocking UI"""
-        def check():
+    def _run(self, stop):
+        tick = 0
+        while not stop.is_set():
             try:
-                # Only check if enough time has passed
-                if not self.updater.should_check_for_updates():
-                    return
-                
-                update_info = self.updater.check_for_updates()
-                self.updater.save_last_check()
-                
-                if update_info.get('available'):
-                    # Update available - show indicator
-                    def show_indicator():
-                        self.update_indicator.config(text="🔔 Update Available!", fg="#10b981")
-                        self.pending_update = update_info # type: ignore
-                    self.root.after(0, show_indicator)
+                self._tick(flush=tick > 0 and tick % self.FLUSH_EVERY == 0)
             except Exception:
                 pass
-        
-        # Run in background thread
-        threading.Thread(target=check, daemon=True).start()
-    
-    def start_token_refresh_checker(self):
-        """Periodically check and refresh Twitch tokens every 15 minutes.
-        Refreshes tokens proactively at 3 hours (before 4-hour expiration).
-        This allows refresh tokens to work indefinitely!"""
-        def check_and_refresh():
+            tick += 1
+            stop.wait(self.INTERVAL)
+
+    def _tick(self, flush):
+        with self._lock:
+            if flush:
+                self.pid_game = {}
+            pids = list_pids()
+            alive = set(pids)
+            for pid in [p for p in self.pid_game if p not in alive]:
+                del self.pid_game[pid]
+            for pid in pids:
+                if pid not in self.pid_game:
+                    exe = process_exe(pid)
+                    self.pid_game[pid] = self.match(exe) if exe else None
+            names = {g for g in self.pid_game.values() if g}
+        now = time.time()
+        for n in names:
+            self.running.setdefault(n, now)
+        for n in [n for n in self.running if n not in names]:
+            del self.running[n]
+
+        if self.running:
+            self._empty_since = None
+            target = self.current if self.current in self.running else max(self.running, key=self.running.get)
+        elif self.current is None:
+            target = None
+        else:
+            if self._empty_since is None:
+                self._empty_since = now
+            target = None if now - self._empty_since >= self.GRACE else self.current
+
+        if names != self._last_names:
+            self._last_names = names
+            self.post("running", sorted(names))
+        if target != self.current:
+            prev, self.current = self.current, target
+            self.post("game", (target, prev))
+
+
+# ----------------------------------------------------------------------------
+# Twitch
+# ----------------------------------------------------------------------------
+class Twitch:
+    CLIENT_ID = "bx6wngghort5hzinkao14iokr4gj43"
+    SCOPES = "channel:manage:broadcast"
+    TOKEN_URL = "https://id.twitch.tv/oauth2/token"
+
+    def __init__(self):
+        c = read_json(TWITCH_FILE, {}) or {}
+        self.login = c.get("channel_name") or ""
+        self.user_id = c.get("user_id")
+        self.access = unprotect(c.get("access_token"))
+        self.refresh_token = unprotect(c.get("refresh_token"))
+        self.validated_at = 0
+        self.expires_at = 0
+        self.lock = threading.RLock()
+        self.categories = read_json(CATEGORY_CACHE_FILE, {}) or {}
+        self.lost_login = False
+        if c.get("access_token") and not self.access and not self.refresh_token:
+            self.lost_login = True  # v1 token we couldn't read - ask to reconnect
+
+    @property
+    def connected(self):
+        return bool(self.access or self.refresh_token)
+
+    def save(self):
+        write_json(TWITCH_FILE, {"version": 2, "enabled": self.connected, "channel_name": self.login,
+                                 "user_id": self.user_id, "access_token": protect(self.access),
+                                 "refresh_token": protect(self.refresh_token)})
+
+    def disconnect(self):
+        """Forget the tokens now; revoke the old one with Twitch in the background."""
+        with self.lock:
+            tok = self.access
+            self.access = self.refresh_token = None
+            self.user_id, self.login = None, ""
+            self.save()
+        if tok:
+            threading.Thread(target=http, args=("POST", "https://id.twitch.tv/oauth2/revoke"),
+                             kwargs={"data": {"client_id": self.CLIENT_ID, "token": tok}, "timeout": 6},
+                             daemon=True).start()
+
+    # -- device code sign-in (Twitch's recommended flow for desktop apps: no password and
+    #    no client secret ever pass through this app, you approve on twitch.tv itself)
+    def start_device_flow(self):
+        """Returns (data, error). data['verification_uri'] already contains the code."""
+        st, d = http("POST", "https://id.twitch.tv/oauth2/device",
+                     data={"client_id": self.CLIENT_ID, "scopes": self.SCOPES})
+        if st == 200 and d and d.get("device_code") and d.get("user_code"):
+            uri = d.get("verification_uri") or ""
+            if urllib.parse.urlsplit(uri).hostname not in ("www.twitch.tv", "twitch.tv"):
+                d["verification_uri"] = "https://www.twitch.tv/activate"
+            d["expires_at"] = time.time() + int(d.get("expires_in", 1800))
+            return d, None
+        return None, ("offline" if st == 0 else "twitch")
+
+    def poll_device_flow(self, d, cancel):
+        """Wait for you to approve on twitch.tv. Returns (ok, reason)."""
+        interval = max(1, int(d.get("interval", 5)))
+        deadline = d.get("expires_at") or time.time() + 1800
+        while time.time() < deadline:
+            if cancel.wait(interval):
+                return False, "cancelled"
+            st, t = http("POST", self.TOKEN_URL, data={
+                "client_id": self.CLIENT_ID, "scopes": self.SCOPES, "device_code": d["device_code"],
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+            if cancel.is_set():
+                return False, "cancelled"
+            if st == 200 and t and t.get("access_token"):
+                return self._accept_tokens(t)
+            msg = str((t or {}).get("message", "")).lower()
+            if st == 0 or "pending" in msg:
+                continue  # not approved yet (or a network blip) - keep waiting
+            if "slow_down" in msg:
+                interval += 5
+            elif "denied" in msg or "declined" in msg:
+                return False, "denied"
+            elif "invalid" in msg or "expired" in msg:
+                return False, "expired"
+            elif st >= 500:
+                continue
+            else:
+                return False, "twitch"
+        return False, "expired"
+
+    def _accept_tokens(self, t):
+        """Keep the new tokens only after Twitch confirms they belong to this app
+        and carry exactly the permission we asked for."""
+        st, info = http("GET", "https://id.twitch.tv/oauth2/validate",
+                        headers={"Authorization": "OAuth " + t["access_token"]}, timeout=8)
+        if st != 200 or not info:
+            return False, ("offline" if st == 0 else "twitch")
+        if info.get("client_id") != self.CLIENT_ID or self.SCOPES not in (info.get("scopes") or []):
+            return False, "wrong_token"
+        with self.lock:
+            now = time.time()
+            self.access = t["access_token"]
+            self.refresh_token = t.get("refresh_token")
+            self.user_id = info.get("user_id")
+            self.login = info.get("login") or ""
+            exp = int(info.get("expires_in") or t.get("expires_in") or 0)
+            self.expires_at = now + exp if exp else 0
+            self.validated_at = now
+            self.lost_login = False
+            self.save()
+        return True, "ok"
+
+    # -- token upkeep
+    def _refresh(self):
+        if not self.refresh_token:
+            return False
+        st, d = http("POST", self.TOKEN_URL, data={"client_id": self.CLIENT_ID, "grant_type": "refresh_token",
+                                                    "refresh_token": self.refresh_token})
+        if st == 200 and d and d.get("access_token"):
+            self.access = d["access_token"]
+            self.refresh_token = d.get("refresh_token", self.refresh_token)
+            self.expires_at = time.time() + int(d.get("expires_in", 14000))
+            self.validated_at = time.time()
+            self.save()
+            return True
+        if st in (400, 401):
+            self.access = self.refresh_token = None
+            self.lost_login = True
+            self.save()
+        return False
+
+    def validate(self, force=False):
+        with self.lock:
+            if not self.access:
+                ok = self._refresh()
+                return self.validate(force=True) if ok and not self.user_id else ok
+            now = time.time()
+            if not force and now - self.validated_at < 3000 and (not self.expires_at or now < self.expires_at - 600):
+                return True
+            st, d = http("GET", "https://id.twitch.tv/oauth2/validate",
+                         headers={"Authorization": "OAuth " + self.access}, timeout=8)
+            if st == 200 and d:
+                if d.get("client_id") != self.CLIENT_ID or self.SCOPES not in (d.get("scopes") or []):
+                    self.access = self.refresh_token = None  # permission was changed/removed
+                    self.lost_login = True
+                    self.save()
+                    return False
+                self.validated_at = now
+                exp = int(d.get("expires_in") or 0)
+                self.expires_at = now + exp if exp else 0
+                changed = (d.get("user_id"), d.get("login")) != (self.user_id, self.login)
+                self.user_id = d.get("user_id") or self.user_id
+                self.login = d.get("login") or self.login
+                if changed:
+                    self.save()
+                if exp and exp < 900:
+                    self._refresh()
+                return True
+            if st == 401:
+                return self._refresh()
+            return st == 0  # offline: keep the token, the request will be retried
+
+    def _api(self, method, url, **kw):
+        for attempt in range(2):
+            h = {"Authorization": "Bearer " + (self.access or ""), "Client-Id": self.CLIENT_ID}
+            st, d = http(method, url, headers=h, **kw)
+            if st == 401 and attempt == 0 and self._refresh():
+                continue
+            return st, d
+        return 0, None
+
+    def find_category(self, game):
+        key = name_key(game)
+        if key in self.categories:
+            return tuple(self.categories[key][:2])
+        query = CATEGORY_ALIASES.get(clean_name(game).lower(), clean_name(game))
+        st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"name": query})
+        result = None
+        art = ""
+        if st == 200 and d and d.get("data"):
+            g = d["data"][0]
+            result = (g["id"], g["name"])
+            art = g.get("box_art_url") or ""
+        elif st in (200, 400):
+            st, d = self._api("GET", "https://api.twitch.tv/helix/search/categories",
+                              params={"query": query, "first": 20})
+            if st != 200:
+                return None
+            items = (d or {}).get("data") or []
+            qk = name_key(query)
+            best = (next((i for i in items if name_key(i["name"]) == qk), None)
+                    or next((i for i in items if qk.startswith(name_key(i["name"])) and len(name_key(i["name"])) >= 4), None)
+                    or next((i for i in items if name_key(i["name"]).startswith(qk)), None)
+                    or (items[0] if items else None))
+            result = (best["id"], best["name"]) if best else GAMES_DEMOS
+            close = best and (name_key(best["name"]) == qk or name_key(best["name"]).startswith(qk)
+                              or (qk.startswith(name_key(best["name"])) and len(name_key(best["name"])) >= 4))
+            art = (best.get("box_art_url") or "") if close else ""  # never show a wrong game's cover
+        if result:
+            self.categories[key] = [result[0], result[1], art]
+            write_json(CATEGORY_CACHE_FILE, self.categories)
+        return result
+
+    def box_art(self, game, w, h):
+        """URL of the game's Twitch box art (portrait cover), or None."""
+        key = name_key(game)
+        cached = self.categories.get(key)
+        if not cached and self.connected:
+            with self.lock:
+                if self.validate():
+                    self.find_category(game)
+            cached = self.categories.get(key)
+        if not cached:
+            return None
+        if len(cached) < 3 and self.connected and cached[0] not in (GAMES_DEMOS[0], JUST_CHATTING[0]):
+            st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"id": cached[0]})
+            if st == 200 and d and d.get("data"):
+                cached = self.categories[key] = [cached[0], cached[1], d["data"][0].get("box_art_url") or ""]
+                write_json(CATEGORY_CACHE_FILE, self.categories)
+        url = cached[2] if len(cached) > 2 else ""
+        return url.replace("{width}", str(w)).replace("{height}", str(h)) if url else None
+
+    def apply(self, game):
+        """Set the channel category for `game` (None = Just Chatting). Returns (ok, category name or error)."""
+        with self.lock:
+            if not self.connected:
+                return False, "Twitch isn't connected"
+            if not self.validate() or not self.user_id:
+                return False, ("Please reconnect Twitch" if not self.connected else "Can't reach Twitch")
+            cat = JUST_CHATTING if game is None else self.find_category(game)
+            if not cat:
+                return False, "Can't reach Twitch"
+            st, _ = self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
+                              json_body={"game_id": cat[0]})
+            if st == 204:
+                return True, cat[1]
+            return False, f"Twitch said no (error {st})" if st else "Can't reach Twitch"
+
+    def current_category(self):
+        with self.lock:
+            if not self.validate() or not self.user_id:
+                return None
+            st, d = self._api("GET", "https://api.twitch.tv/helix/channels", params={"broadcaster_id": self.user_id})
+            if st == 200 and d and d.get("data"):
+                return d["data"][0].get("game_name") or None
+            return None
+
+
+class CategoryWorker:
+    """One background thread that applies the newest wanted category, retrying if offline."""
+    _NONE = object()
+
+    def __init__(self, twitch, post):
+        self.twitch, self.post = twitch, post
+        self.cv = threading.Condition()
+        self.pending = self._NONE
+        self.gen = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def request(self, game):
+        with self.cv:
+            self.pending = game
+            self.gen += 1
+            self.cv.notify()
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while self.pending is self._NONE:
+                    self.cv.wait()
+                game, gen = self.pending, self.gen
+                self.pending = self._NONE
+            self.post("category_busy", game)
+            ok, info = self.twitch.apply(game)
+            self.post("category", (ok, info, game))
+            if not ok and self.twitch.connected:
+                with self.cv:
+                    self.cv.wait(timeout=20)
+                    if self.pending is self._NONE and self.gen == gen:
+                        self.pending = game
+
+
+# ----------------------------------------------------------------------------
+# Game art: icons from the game's exe, covers from Steam / Twitch.
+# Uses Windows' own GDI+ to read JPGs (no Pillow needed) and caches PNGs on disk.
+# ----------------------------------------------------------------------------
+def png_bytes(w, h, rgba):
+    """Minimal PNG encoder (RGBA, 8-bit)."""
+    stride = w * 4
+    raw = b"".join(b"\x00" + rgba[y * stride:(y + 1) * stride] for y in range(h))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def find_main_exe(game):
+    """Best guess at the game's main executable (for its icon)."""
+    for e in game.exes:
+        if os.path.isfile(e) and not Monitor.IGNORE.search(os.path.basename(e)):
+            return e
+    gk = name_key(game.name)
+    best, best_score = None, -1
+    skip_dirs = {"redist", "_commonredist", "redistributables", "directx", "vcredist", "dotnet", "support",
+                 "installers", "easyanticheat", "battleye", "engine", "__installer", "_installer", "prereqs"}
+    for d in game.dirs:
+        seen = 0
+        for root, dirs, files in os.walk(d):
+            depth = root[len(d):].count(os.sep)
+            dirs[:] = [x for x in dirs if x.lower() not in skip_dirs] if depth < 4 else []
+            for f in files:
+                if not f.lower().endswith(".exe") or Monitor.IGNORE.search(f):
+                    continue
+                seen += 1
+                path = os.path.join(root, f)
+                stem = name_key(os.path.splitext(f)[0].replace("-Win64-Shipping", ""))
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                score = min(size / 1e6, 60) + (100 if stem and (stem in gk or gk in stem) else 0) \
+                    + (25 if "shipping" in f.lower() else 0) - depth * 3
+                if score > best_score:
+                    best, best_score = path, score
+            if seen > 400:
+                break
+    return best
+
+
+if IS_WIN:
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
+                    ("Data4", ctypes.c_ubyte * 8)]
+
+    class _ICONINFO(ctypes.Structure):
+        _fields_ = [("fIcon", wintypes.BOOL), ("xHotspot", wintypes.DWORD), ("yHotspot", wintypes.DWORD),
+                    ("hbmMask", wintypes.HBITMAP), ("hbmColor", wintypes.HBITMAP)]
+
+    class _BITMAP(ctypes.Structure):
+        _fields_ = [("bmType", wintypes.LONG), ("bmWidth", wintypes.LONG), ("bmHeight", wintypes.LONG),
+                    ("bmWidthBytes", wintypes.LONG), ("bmPlanes", wintypes.WORD), ("bmBitsPixel", wintypes.WORD),
+                    ("bmBits", ctypes.c_void_p)]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD), ("bmiColors", wintypes.DWORD * 4)]
+
+    class _WinImaging:
+        """Icon extraction (user32/gdi32) and JPG/PNG scaling (GDI+), all via ctypes."""
+        PNG_ENCODER = None
+
+        def __init__(self):
+            W = wintypes
+            u = self.u = ctypes.WinDLL("user32")
+            g = self.gdi = ctypes.WinDLL("gdi32")
+            u.PrivateExtractIconsW.argtypes = [W.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                               ctypes.POINTER(W.HICON), ctypes.POINTER(W.UINT), W.UINT, W.UINT]
+            u.PrivateExtractIconsW.restype = W.UINT
+            u.GetIconInfo.argtypes = [W.HICON, ctypes.POINTER(_ICONINFO)]
+            u.GetIconInfo.restype = W.BOOL
+            u.DestroyIcon.argtypes = [W.HICON]
+            u.GetDC.argtypes = [W.HWND]
+            u.GetDC.restype = W.HDC
+            u.ReleaseDC.argtypes = [W.HWND, W.HDC]
+            g.GetObjectW.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p]
+            g.GetObjectW.restype = ctypes.c_int
+            g.GetDIBits.argtypes = [W.HDC, W.HBITMAP, W.UINT, W.UINT, ctypes.c_void_p,
+                                    ctypes.POINTER(_BITMAPINFO), W.UINT]
+            g.GetDIBits.restype = ctypes.c_int
+            g.DeleteObject.argtypes = [W.HANDLE]
+
+            gp = self.gp = ctypes.WinDLL("gdiplus")
+
+            class _StartupInput(ctypes.Structure):
+                _fields_ = [("GdiplusVersion", ctypes.c_uint32), ("DebugEventCallback", ctypes.c_void_p),
+                            ("SuppressBackgroundThread", W.BOOL), ("SuppressExternalCodecs", W.BOOL)]
+            vp, P = ctypes.c_void_p, ctypes.POINTER
+            gp.GdiplusStartup.argtypes = [P(ctypes.c_size_t), P(_StartupInput), vp]
+            gp.GdipCreateBitmapFromFile.argtypes = [W.LPCWSTR, P(vp)]
+            gp.GdipGetImageWidth.argtypes = [vp, P(ctypes.c_uint)]
+            gp.GdipGetImageHeight.argtypes = [vp, P(ctypes.c_uint)]
+            gp.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vp, P(vp)]
+            gp.GdipGetImageGraphicsContext.argtypes = [vp, P(vp)]
+            gp.GdipSetInterpolationMode.argtypes = [vp, ctypes.c_int]
+            gp.GdipSetPixelOffsetMode.argtypes = [vp, ctypes.c_int]
+            gp.GdipDrawImageRectRectI.argtypes = [vp, vp] + [ctypes.c_int] * 9 + [vp, vp, vp]
+            gp.GdipDeleteGraphics.argtypes = [vp]
+            gp.GdipDisposeImage.argtypes = [vp]
+            gp.GdipSaveImageToFile.argtypes = [vp, W.LPCWSTR, P(_GUID), vp]
+            self.token = ctypes.c_size_t()
+            si = _StartupInput(1, None, False, False)
+            if gp.GdiplusStartup(ctypes.byref(self.token), ctypes.byref(si), None) != 0:
+                raise OSError("GDI+ unavailable")
+            self.png = _GUID(0x557CF406, 0x1A04, 0x11D3, (ctypes.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E))
+
+        def _bits(self, hdc, hbm, w, h):
+            bmi = _BITMAPINFO()
+            bmi.biSize = 40
+            bmi.biWidth, bmi.biHeight = w, -h  # top-down rows
+            bmi.biPlanes, bmi.biBitCount, bmi.biCompression = 1, 32, 0
+            buf = (ctypes.c_ubyte * (w * h * 4))()
+            if not self.gdi.GetDIBits(hdc, hbm, 0, h, buf, ctypes.byref(bmi), 0):
+                return None
+            return bytearray(buf)
+
+        def icon_png(self, exe, size, dst):
+            hicon = wintypes.HICON()
+            if not self.u.PrivateExtractIconsW(exe, 0, size, size, ctypes.byref(hicon), None, 1, 0) or not hicon:
+                return False
+            ii = _ICONINFO()
             try:
-                if self.twitch.is_authenticated():
-                    result = self.twitch.ensure_token_valid()
-            except Exception as e:
+                if not self.u.GetIconInfo(hicon, ctypes.byref(ii)) or not ii.hbmColor:
+                    return False
+                bm = _BITMAP()
+                self.gdi.GetObjectW(ii.hbmColor, ctypes.sizeof(_BITMAP), ctypes.byref(bm))
+                w, h = bm.bmWidth, abs(bm.bmHeight)
+                hdc = self.u.GetDC(None)
+                try:
+                    px_ = self._bits(hdc, ii.hbmColor, w, h)
+                    if px_ is None:
+                        return False
+                    if not any(px_[3::4]):  # old icon without alpha: use the mask
+                        mask = self._bits(hdc, ii.hbmMask, w, h) if ii.hbmMask else None
+                        for i in range(0, len(px_), 4):
+                            px_[i + 3] = 0 if (mask and mask[i]) else 255
+                finally:
+                    self.u.ReleaseDC(None, hdc)
+                px_[0::4], px_[2::4] = px_[2::4], px_[0::4]  # BGRA -> RGBA
+                with open(dst, "wb") as f:
+                    f.write(png_bytes(w, h, bytes(px_)))
+                return True
+            finally:
+                for hbm in (ii.hbmColor, ii.hbmMask):
+                    if hbm:
+                        self.gdi.DeleteObject(hbm)
+                self.u.DestroyIcon(hicon)
+
+        def fit_png(self, src, dst, w, h):
+            gp, vp = self.gp, ctypes.c_void_p
+            img = vp()
+            if gp.GdipCreateBitmapFromFile(src, ctypes.byref(img)) != 0 or not img:
+                return False
+            try:
+                iw, ih = ctypes.c_uint(), ctypes.c_uint()
+                gp.GdipGetImageWidth(img, ctypes.byref(iw))
+                gp.GdipGetImageHeight(img, ctypes.byref(ih))
+                if not iw.value or not ih.value:
+                    return False
+                scale = max(w / iw.value, h / ih.value)
+                sw, sh = int(round(w / scale)), int(round(h / scale))
+                sx, sy = (iw.value - sw) // 2, (ih.value - sh) // 2
+                bmp, gr = vp(), vp()
+                if gp.GdipCreateBitmapFromScan0(w, h, 0, 0x26200A, None, ctypes.byref(bmp)) != 0:
+                    return False
+                try:
+                    gp.GdipGetImageGraphicsContext(bmp, ctypes.byref(gr))
+                    gp.GdipSetInterpolationMode(gr, 7)   # high quality bicubic
+                    gp.GdipSetPixelOffsetMode(gr, 2)     # high quality
+                    gp.GdipDrawImageRectRectI(gr, img, 0, 0, w, h, sx, sy, sw, sh, 2, None, None, None)
+                    gp.GdipDeleteGraphics(gr)
+                    return gp.GdipSaveImageToFile(bmp, dst, ctypes.byref(self.png), None) == 0
+                finally:
+                    gp.GdipDisposeImage(bmp)
+            finally:
+                gp.GdipDisposeImage(img)
+
+
+class Imaging:
+    """Picks the platform backend: Windows APIs, or Pillow if present (dev / other OS)."""
+
+    def __init__(self):
+        self.win = None
+        if IS_WIN:
+            try:
+                self.win = _WinImaging()
+            except Exception:
+                self.win = None
+
+    def icon_png(self, exe, size, dst):
+        try:
+            return bool(self.win and self.win.icon_png(exe, size, dst))
+        except Exception:
+            return False
+
+    def fit_png(self, src, dst, w, h):
+        try:
+            if self.win:
+                return self.win.fit_png(src, dst, w, h)
+            from PIL import Image, ImageOps  # optional, never required on Windows
+            with Image.open(src) as im:
+                ImageOps.fit(im.convert("RGBA"), (w, h), Image.LANCZOS).save(dst, "PNG")
+            return True
+        except Exception:
+            return False
+
+
+def download(url, dst, limit=8 * 1024 * 1024):
+    if urllib.parse.urlsplit(url).scheme != "https":
+        return False
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"TwitchGameChanger/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            if r.status != 200:
+                return False
+            data = r.read(limit + 1)
+        if len(data) > limit or len(data) < 256:
+            return False
+        with open(dst, "wb") as f:
+            f.write(data)
+        return True
+    except Exception:
+        return False
+
+
+class ArtStore:
+    """Finds, converts and caches game icons and covers in a background thread.
+    The UI only ever loads small ready-made PNGs from disk."""
+    RETRY_AFTER = 7 * 24 * 3600
+
+    def __init__(self, twitch, post, icon_px, cover_w, cover_h):
+        ART_DIR.mkdir(parents=True, exist_ok=True)
+        self.twitch, self.post = twitch, post
+        self.icon_px, self.cover_w, self.cover_h = icon_px, cover_w, cover_h
+        self.index = read_json(ART_DIR / "index.json", {}) or {}
+        self.lock = threading.Lock()
+        self.q = queue.PriorityQueue()
+        self.seq = 0
+        self.pending = set()
+        self.images = {}       # (kind, key) -> PhotoImage (UI thread only)
+        self._thread = None
+
+    def path(self, kind, key):
+        size = f"{self.icon_px}" if kind == "icon" else f"{self.cover_w}x{self.cover_h}"
+        return ART_DIR / f"{kind}_{key}_{size}.png"
+
+    def get(self, kind, game):
+        """UI thread: return a PhotoImage, or None (and queue the work)."""
+        key = name_key(game.name)
+        ik = (kind, key)
+        if ik in self.images:
+            return self.images[ik]
+        p = self.path(kind, key)
+        if p.exists():
+            try:
+                img = tk.PhotoImage(file=str(p))
+                self.images[ik] = img
+                return img
+            except tk.TclError:
                 pass
-        
-        # Check tokens now
-        threading.Thread(target=check_and_refresh, daemon=True).start()
-        
-        # Schedule next check in 15 minutes (900000 milliseconds)
-        self.root.after(900000, self.start_token_refresh_checker)
-    
-    def show_update_dialog(self):
-        """Show update dialog with release notes and install option"""
-        # Check if there's a pending update
-        if not hasattr(self, 'pending_update'):
-            # Manual check
-            self.status.config(text="🔍 Checking for updates...", fg="#60a5fa")
-            
-            def check_and_show():
-                update_info = self.updater.check_for_updates()
-                
-                def show_result():
-                    if update_info.get('available'):
-                        self.pending_update = update_info # type: ignore
-                        self._display_update_dialog(update_info)
-                    else:
-                        self.status.config(text=f"✅ You're on the latest version (v{APP_VERSION})", fg="#10b981")
-                        messagebox.showinfo("No Updates", f"You're already running the latest version!\n\nCurrent version: v{APP_VERSION}")
-                
-                self.root.after(0, show_result)
-            
-            threading.Thread(target=check_and_show, daemon=True).start()
-        else:
-            self._display_update_dialog(self.pending_update) # type: ignore
-    
-    def _display_update_dialog(self, update_info):
-        """Display the actual update dialog"""
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Update Available")
-        dialog.geometry("700x700")
-        dialog.resizable(False, False)  # Disable resizing
-        dialog.configure(bg="#0f1629")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        
-        # Header
-        tk.Label(dialog, text="🎉 Update Available!", font=("Segoe UI", 16, "bold"), bg="#0f1629", fg="#10b981").pack(pady=15)
-        
-        # Version info
-        version_frame = tk.Frame(dialog, bg="#0f1629")
-        version_frame.pack(pady=8)
-        tk.Label(version_frame, text=f"Current: v{APP_VERSION}", font=("Segoe UI", 10), bg="#0f1629", fg="#9ca3af").pack()
-        tk.Label(version_frame, text=f"New: v{update_info['version']}", font=("Segoe UI", 12, "bold"), bg="#0f1629", fg="#10b981").pack()
-        
-        # Release notes
-        tk.Label(dialog, text="📝 What's New:", font=("Segoe UI", 11, "bold"), bg="#0f1629", fg="#ffffff").pack(pady=(15, 8))
-        
-        notes_frame = tk.Frame(dialog, bg="#1a1f3a", highlightthickness=1, highlightbackground="#2a2f4a")
-        notes_frame.pack(fill="both", expand=True, padx=25, pady=(0, 15))
-        
-        notes_text = tk.Text(notes_frame, font=("Segoe UI", 9), bg="#1a1f3a", fg="#e5e7eb", 
-                            wrap="word", relief="flat", padx=12, pady=12, height=8)
-        notes_scrollbar = tk.Scrollbar(notes_frame, command=notes_text.yview)
-        notes_text.config(yscrollcommand=notes_scrollbar.set)
-        notes_scrollbar.pack(side="right", fill="y")
-        notes_text.pack(side="left", fill="both", expand=True)
-        
-        # Insert release notes
-        release_notes = update_info.get('release_notes', 'No release notes available.')
-        notes_text.insert("1.0", release_notes)
-        notes_text.config(state="disabled")
-        
-        # Status label
-        status_label = tk.Label(dialog, text="", font=("Segoe UI", 9), bg="#0f1629", fg="#60a5fa")
-        status_label.pack(pady=8)
-        
-        # Buttons
-        btn_frame = tk.Frame(dialog, bg="#0f1629")
-        btn_frame.pack(pady=15)
-        
-        def install_update():
-            if not update_info.get('download_url'):
-                messagebox.showerror("Error", "No download URL available for this update.")
+        with self.lock:
+            entry = self.index.get(f"{kind}:{key}")
+        if entry:
+            fresh = time.time() - entry.get("t", 0) < self.RETRY_AFTER
+            twitch_new = kind == "cover" and self.twitch.connected and not entry.get("tw")
+            if fresh and not twitch_new:
+                self.images[ik] = None
+                return None
+        self.request(kind, game)
+        return None
+
+    def request(self, kind, game):
+        key = name_key(game.name)
+        if (kind, key) in self.pending:
+            return
+        self.pending.add((kind, key))
+        self.seq += 1
+        snapshot = Game(game.name, game.platforms, game.dirs, game.exes, game.manual)
+        self.q.put((0 if kind == "icon" else 1, self.seq, kind, key, snapshot))
+        if not self._thread:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def forget_misses(self):
+        """After connecting Twitch, try again for games that had no cover."""
+        self.images = {k: v for k, v in self.images.items() if v is not None}
+
+    def loaded(self, kind, key):
+        """UI thread: forget the cached miss so the next draw picks the file up."""
+        self.pending.discard((kind, key))
+        self.images.pop((kind, key), None)
+
+    def _run(self):
+        imaging = Imaging()
+        while True:
+            _, _, kind, key, game = self.q.get()
+            ok = False
+            try:
+                ok = self._make_icon(imaging, game, key) if kind == "icon" else self._make_cover(imaging, game, key)
+            except Exception:
+                ok = False
+            with self.lock:
+                self.index[f"{kind}:{key}"] = {"ok": ok, "t": time.time(), "tw": self.twitch.connected}
+                write_json(ART_DIR / "index.json", self.index)
+            self.post("art", (kind, key))
+
+    def _make_icon(self, imaging, game, key):
+        exe = find_main_exe(game)
+        return bool(exe) and imaging.icon_png(exe, self.icon_px, str(self.path("icon", key)))
+
+    def _make_cover(self, imaging, game, key):
+        dst = str(self.path("cover", key))
+        tmp = str(ART_DIR / f"_dl_{key}.img")
+        sources = []
+        if "Steam" in game.platforms:
+            appid = steam_appid(game)
+            root = steam_root()
+            if appid and root:
+                lc = os.path.join(root, "appcache", "librarycache")
+                sources += [("file", os.path.join(lc, f"{appid}_library_600x900_2x.jpg")),
+                            ("file", os.path.join(lc, f"{appid}_library_600x900.jpg"))]
+                for r, _dirs, files in os.walk(os.path.join(lc, appid)):
+                    sources += [("file", os.path.join(r, f)) for f in files if f.startswith("library_600x900")]
+            if appid:
+                sources += [("url", f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900_2x.jpg"),
+                            ("url", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900.jpg")]
+        sources.append(("twitch", None))
+        for kind, src in sources:
+            if kind == "file":
+                if os.path.isfile(src) and imaging.fit_png(src, dst, self.cover_w, self.cover_h):
+                    return True
+                continue
+            if kind == "twitch":
+                big = self.cover_w > 285
+                src = self.twitch.box_art(game.name, 570 if big else 285, 760 if big else 380)
+                if not src:
+                    continue
+            try:
+                if download(src, tmp) and imaging.fit_png(tmp, dst, self.cover_w, self.cover_h):
+                    return True
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        return False
+
+
+# ----------------------------------------------------------------------------
+# Updates
+# ----------------------------------------------------------------------------
+def parse_version(v):
+    try:
+        parts = (v or "").lstrip("vV").split(".")
+        return tuple(int(re.sub(r"\D", "", p) or 0) for p in (parts + ["0", "0"])[:3])
+    except Exception:
+        return (0, 0, 0)
+
+
+def check_for_update(force=False):
+    last = (read_json(UPDATE_CHECK_FILE, {}) or {}).get("last_check", 0)
+    if not force and time.time() - last < 24 * 3600:
+        return None
+    st, d = http("GET", GITHUB_API_URL, timeout=10)
+    write_json(UPDATE_CHECK_FILE, {"last_check": time.time()})
+    if st != 200 or not d:
+        return {"error": True} if force else None
+    latest = d.get("tag_name", "")
+    if parse_version(latest) <= parse_version(APP_VERSION):
+        return {"available": False}
+    assets = d.get("assets") or []
+    exe = (next((a for a in assets if "installer" in a["name"].lower() and a["name"].lower().endswith(".exe")), None)
+           or next((a for a in assets if a["name"].lower().endswith(".exe")), None))
+    return {"available": True, "version": latest.lstrip("vV"), "notes": d.get("body") or "",
+            "url": exe["browser_download_url"] if exe else None, "page": d.get("html_url")}
+
+
+def download_update(url, progress):
+    target = APP_DIR / "TwitchGameChangerInstaller_Update.exe"
+    req = urllib.request.Request(url, headers={"User-Agent": f"TwitchGameChanger/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(target, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if total:
+                progress(done / total)
+    return str(target)
+
+
+# ----------------------------------------------------------------------------
+# Windows niceties: tray icon, dark title bar, DPI (all via ctypes)
+# ----------------------------------------------------------------------------
+class Tray:
+    """Native Windows tray icon (replaces pystray + Pillow)."""
+    WM_TRAY = 0x8001
+    WM_WAKE = 0x8002
+
+    def __init__(self, tooltip, on_event, menu_items):
+        self.tooltip = tooltip
+        self.on_event = on_event
+        self.menu_items = menu_items
+        self.hwnd = None
+        self.ok = False
+        self._ready = threading.Event()
+        self._jobs = queue.Queue()
+
+    def start(self):
+        if not IS_WIN:
+            return False
+        threading.Thread(target=self._run, daemon=True).start()
+        self._ready.wait(5)
+        return self.ok
+
+    def notify(self, title, text):
+        self._jobs.put(("balloon", title, text))
+        self._wake()
+
+    def set_tooltip(self, text):
+        self._jobs.put(("tip", text))
+        self._wake()
+
+    def stop(self):
+        if self.hwnd:
+            self.u32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE
+
+    def _wake(self):
+        if self.hwnd:
+            self.u32.PostMessageW(self.hwnd, self.WM_WAKE, 0, 0)
+
+    def _run(self):
+        try:
+            self._setup()
+        except Exception:
+            self.ok = False
+            self._ready.set()
+            return
+        msg = wintypes.MSG()
+        while self.u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            self.u32.TranslateMessage(ctypes.byref(msg))
+            self.u32.DispatchMessageW(ctypes.byref(msg))
+
+    def _setup(self):
+        W = wintypes
+        LRESULT = ctypes.c_ssize_t
+        u32 = self.u32 = ctypes.WinDLL("user32")
+        sh = self.sh = ctypes.WinDLL("shell32")
+        k32 = ctypes.WinDLL("kernel32")
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", W.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", W.HINSTANCE), ("hIcon", W.HICON),
+                        ("hCursor", W.HANDLE), ("hbrBackground", W.HBRUSH), ("lpszMenuName", W.LPCWSTR),
+                        ("lpszClassName", W.LPCWSTR)]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [("cbSize", W.DWORD), ("hWnd", W.HWND), ("uID", W.UINT), ("uFlags", W.UINT),
+                        ("uCallbackMessage", W.UINT), ("hIcon", W.HICON), ("szTip", ctypes.c_wchar * 128),
+                        ("dwState", W.DWORD), ("dwStateMask", W.DWORD), ("szInfo", ctypes.c_wchar * 256),
+                        ("uVersion", W.UINT), ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", W.DWORD),
+                        ("guidItem", ctypes.c_ubyte * 16), ("hBalloonIcon", W.HICON)]
+        self.NID = NOTIFYICONDATAW
+
+        u32.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u32.DefWindowProcW.restype = LRESULT
+        u32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u32.RegisterClassW.restype = W.ATOM
+        u32.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
+        u32.CreateWindowExW.restype = W.HWND
+        u32.GetMessageW.argtypes = [ctypes.POINTER(W.MSG), W.HWND, W.UINT, W.UINT]
+        u32.GetMessageW.restype = ctypes.c_int
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(W.MSG)]
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(W.MSG)]
+        u32.DispatchMessageW.restype = LRESULT
+        u32.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        u32.PostMessageW.restype = W.BOOL
+        u32.DestroyWindow.argtypes = [W.HWND]
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.CreatePopupMenu.restype = W.HMENU
+        u32.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_size_t, W.LPCWSTR]
+        u32.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.HWND, ctypes.c_void_p]
+        u32.TrackPopupMenu.restype = ctypes.c_int
+        u32.DestroyMenu.argtypes = [W.HMENU]
+        u32.SetForegroundWindow.argtypes = [W.HWND]
+        u32.GetCursorPos.argtypes = [ctypes.POINTER(W.POINT)]
+        u32.RegisterWindowMessageW.argtypes = [W.LPCWSTR]
+        u32.RegisterWindowMessageW.restype = W.UINT
+        u32.LoadImageW.argtypes = [W.HINSTANCE, W.LPCWSTR, W.UINT, ctypes.c_int, ctypes.c_int, W.UINT]
+        u32.LoadImageW.restype = W.HANDLE
+        u32.LoadIconW.argtypes = [W.HINSTANCE, ctypes.c_void_p]
+        u32.LoadIconW.restype = W.HICON
+        sh.Shell_NotifyIconW.argtypes = [W.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        sh.Shell_NotifyIconW.restype = W.BOOL
+        sh.ExtractIconExW.argtypes = [W.LPCWSTR, ctypes.c_int, ctypes.POINTER(W.HICON), ctypes.POINTER(W.HICON), W.UINT]
+        sh.ExtractIconExW.restype = W.UINT
+        k32.GetModuleHandleW.argtypes = [W.LPCWSTR]
+        k32.GetModuleHandleW.restype = W.HMODULE
+
+        self._taskbar_created = u32.RegisterWindowMessageW("TaskbarCreated")
+        self._proc = WNDPROC(self._wndproc)  # keep a reference!
+        hinst = k32.GetModuleHandleW(None)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = hinst
+        wc.lpszClassName = "TwitchGameChangerTray"
+        u32.RegisterClassW(ctypes.byref(wc))
+        self.hwnd = u32.CreateWindowExW(0, wc.lpszClassName, APP_NAME, 0, 0, 0, 0, 0, None, None, hinst, None)
+        if not self.hwnd:
+            raise OSError("tray window")
+
+        self.hicon = None
+        ico = resource_path("icon.ico")
+        if ico:
+            self.hicon = u32.LoadImageW(None, ico, 1, 0, 0, 0x10 | 0x40)  # IMAGE_ICON, LR_LOADFROMFILE|LR_DEFAULTSIZE
+        if not self.hicon and getattr(sys, "frozen", False):
+            small = W.HICON()
+            if sh.ExtractIconExW(sys.executable, 0, None, ctypes.byref(small), 1) and small.value:
+                self.hicon = small.value
+        if not self.hicon:
+            self.hicon = u32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+        self.ok = bool(self._add())
+        self._ready.set()
+
+    def _nid(self, flags):
+        nid = self.NID()
+        nid.cbSize = ctypes.sizeof(self.NID)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = self.hicon
+        nid.szTip = self.tooltip[:127]
+        return nid
+
+    def _add(self):
+        return self.sh.Shell_NotifyIconW(0, ctypes.byref(self._nid(0x1 | 0x2 | 0x4)))  # NIM_ADD
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        try:
+            if msg == self.WM_TRAY:
+                ev = lp & 0xFFFF
+                if ev in (0x0202, 0x0203):  # left click / double click
+                    self.on_event("open")
+                elif ev in (0x0205, 0x007B):  # right click / context menu
+                    self._menu(hwnd)
+                return 0
+            if msg == self.WM_WAKE:
+                self._drain()
+                return 0
+            if msg == self._taskbar_created:  # Explorer restarted
+                self._add()
+                return 0
+            if msg == 0x0010:  # WM_CLOSE
+                self.u32.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:  # WM_DESTROY
+                self.sh.Shell_NotifyIconW(2, ctypes.byref(self._nid(0)))  # NIM_DELETE
+                self.u32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return self.u32.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _drain(self):
+        while True:
+            try:
+                job = self._jobs.get_nowait()
+            except queue.Empty:
                 return
-            
-            # Disable buttons during download
-            install_btn.config(state="disabled")
-            later_btn.config(state="disabled")
-            
-            def update_callback(message):
-                status_label.config(text=message)
-            
-            def do_install():
-                success = self.updater.download_and_install_update(
-                    update_info['download_url'], 
-                    callback=update_callback
-                )
-                
-                if success:
-                    # Installer will handle closing and restarting
-                    def close_app():
-                        status_label.config(text="✅ Update will install shortly...")
-                        self.root.after(2000, lambda: self.quit_app())
-                    self.root.after(0, close_app)
-                else:
-                    def re_enable():
-                        install_btn.config(state="normal")
-                        later_btn.config(state="normal")
-                        status_label.config(text="❌ Update failed. Please try again.", fg="#ef4444")
-                    self.root.after(0, re_enable)
-            
-            threading.Thread(target=do_install, daemon=True).start()
-        
-        install_btn = tk.Button(btn_frame, text="⬇️ Install Update", command=install_update, 
-                               font=("Segoe UI", 10, "bold"), bg="#10b981", fg="#ffffff", 
-                               activebackground="#059669", relief="flat", padx=25, pady=8, 
-                               cursor="hand2", borderwidth=0)
-        install_btn.pack(side="left", padx=4)
-        
-        later_btn = tk.Button(btn_frame, text="Later", command=dialog.destroy, 
-                             font=("Segoe UI", 10), bg="#374151", fg="#ffffff", 
-                             relief="flat", padx=25, pady=8, cursor="hand2", borderwidth=0)
-        later_btn.pack(side="left", padx=4)
-        
-        # View on GitHub button
-        if update_info.get('html_url'):
-            def open_github():
-                import webbrowser
-                webbrowser.open(update_info['html_url'])
-            
-            tk.Button(btn_frame, text="View on GitHub", command=open_github, 
-                     font=("Segoe UI", 8), bg="#1f2937", fg="#9ca3af", 
-                     relief="flat", padx=18, pady=6, cursor="hand2", borderwidth=0).pack(side="left", padx=4)
+            if job[0] == "tip":
+                self.tooltip = job[1]
+                self.sh.Shell_NotifyIconW(1, ctypes.byref(self._nid(0x4)))  # NIM_MODIFY tip
+            elif job[0] == "balloon":
+                nid = self._nid(0x10)  # NIF_INFO
+                nid.szInfoTitle = job[1][:63]
+                nid.szInfo = job[2][:255]
+                nid.dwInfoFlags = 0x1 | 0x10  # NIIF_INFO | NIIF_NOSOUND (no "ding" on stream)
+                self.sh.Shell_NotifyIconW(1, ctypes.byref(nid))
 
-    def on_closing(self):
-        """Fallback for non-tray systems, or if tray fails."""
-        if self.monitor and self.monitor.active:
-            if messagebox.askyesno("Monitor Active", "Game monitor is active. Exit anyway?\n\nThis will stop tracking your games."):
-                self.monitor.stop()
-                self.root.destroy()
+    def _menu(self, hwnd):
+        menu = self.u32.CreatePopupMenu()
+        actions = {}
+        for i, entry in enumerate(self.menu_items(), start=1):
+            if entry is None:
+                self.u32.AppendMenuW(menu, 0x800, 0, None)  # separator
+                continue
+            label, action, checked = entry
+            actions[i] = action
+            self.u32.AppendMenuW(menu, 0x0 | (0x8 if checked else 0), i, label)
+        pt = wintypes.POINT()
+        self.u32.GetCursorPos(ctypes.byref(pt))
+        self.u32.SetForegroundWindow(hwnd)
+        cmd = self.u32.TrackPopupMenu(menu, 0x100 | 0x80 | 0x2, pt.x, pt.y, 0, hwnd, None)
+        self.u32.PostMessageW(hwnd, 0, 0, 0)
+        self.u32.DestroyMenu(menu)
+        if cmd in actions:
+            self.on_event(actions[cmd])
+
+
+def enable_dpi_awareness():
+    if not IS_WIN:
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def dark_title_bar(win, color="#0c0c0e"):
+    if not IS_WIN:
+        return
+    try:
+        win.update_idletasks()
+        u32 = ctypes.windll.user32
+        u32.GetParent.restype = ctypes.c_void_p
+        u32.GetParent.argtypes = [ctypes.c_void_p]
+        hwnd = u32.GetParent(win.winfo_id())
+        dwm = ctypes.windll.dwmapi
+        on = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old builds)
+            if dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), attr, ctypes.byref(on), 4) == 0:
+                break
+        r, g, b = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+        cref = ctypes.c_int(r | (g << 8) | (b << 16))
+        dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 35, ctypes.byref(cref), 4)  # caption colour (Win11)
+    except Exception:
+        pass
+
+
+def single_instance():
+    """Returns a listening socket if we're the first instance, None if another one is running."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if IS_WIN:
+            s.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", 0x4), 1)
+        s.bind(("127.0.0.1", INSTANCE_PORT))
+        s.listen(4)
+        return s
+    except OSError:
+        s.close()
+    try:
+        with socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=1.5) as c:
+            c.sendall(b"show")
+        return None
+    except OSError:
+        return False  # couldn't tell - just run
+
+
+# ============================================================================
+# UI
+# ============================================================================
+C = {
+    "bg": "#0c0c0e",
+    "side_top": "#1b1b1f",
+    "side_bot": "#0e0e10",
+    "card": "#141417",
+    "card_top": "#1f1f24",
+    "card_bot": "#131316",
+    "hover": "#1c1c20",
+    "input": "#17171a",
+    "line": "#26262b",
+    "line_hi": "#3a3a41",
+    "chip": "#222226",
+    "text": "#f4f4f5",
+    "muted": "#a1a1aa",
+    "dim": "#71717a",
+    "faint": "#52525b",
+    "accent": "#a970ff",
+    "accent_hi": "#bf94ff",
+    "accent_bg": "#2a1f3d",
+    "green": "#34d399",
+    "green_bg": "#11291f",
+    "red": "#f87171",
+    "amber": "#fbbf24",
+}
+
+S = 1.0  # UI scale (set from screen DPI)
+
+
+def px(v):
+    return int(round(v * S))
+
+
+def _rgb(c):
+    return int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)
+
+
+def mix(a, b, t):
+    ra, ga, ba = _rgb(a)
+    rb, gb, bb = _rgb(b)
+    t = max(0.0, min(1.0, t))
+    return "#%02x%02x%02x" % (int(ra + (rb - ra) * t), int(ga + (gb - ga) * t), int(ba + (bb - ba) * t))
+
+
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
+def ease_in_out(t):
+    return 4 * t * t * t if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
+
+
+def round_rect(cv, x1, y1, x2, y2, r, **kw):
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r, x2, y2 - r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
+           x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+def gradient_round(cv, x1, y1, x2, y2, r, c1, c2, tags=(), step=1):
+    """Rounded rectangle filled with a vertical gradient (drawn as thin lines)."""
+    h = int(y2 - y1)
+    for i in range(0, h, step):
+        dy = min(i, h - 1 - i)
+        inset = r - math.sqrt(max(0.0, r * r - (r - dy - 0.5) ** 2)) if dy < r else 0
+        cv.create_line(x1 + inset, y1 + i + step / 2, x2 - inset, y1 + i + step / 2, width=step,
+                       fill=mix(c1, c2, i / max(1, h - 1)), tags=tags)
+
+
+def mask_corners(cv, x1, y1, x2, y2, r, bg, tags=()):
+    """Round an image's corners by painting the background colour over them."""
+    for cx, cy, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+        pts = [cx, cy]
+        for k in range(9):
+            a = math.pi / 2 * k / 8
+            pts += [cx + sx * (r - r * math.cos(a)), cy + sy * (r - r * math.sin(a))]
+        cv.create_polygon(pts, fill=bg, outline=bg, tags=tags)
+
+
+class Anim:
+    """Tiny tween helper based on Tk's after()."""
+
+    def __init__(self, widget):
+        self.w = widget
+        self.jobs = {}
+
+    def run(self, key, ms, fn, done=None, ease=ease_out):
+        self.cancel(key)
+        start = time.perf_counter()
+
+        def step():
+            t = min(1.0, (time.perf_counter() - start) * 1000 / ms)
+            try:
+                fn(ease(t))
+            except tk.TclError:
+                self.jobs.pop(key, None)
+                return
+            if t < 1:
+                self.jobs[key] = self.w.after(15, step)
+            else:
+                self.jobs.pop(key, None)
+                if done:
+                    done()
+        step()
+
+    def cancel(self, key):
+        job = self.jobs.pop(key, None)
+        if job:
+            try:
+                self.w.after_cancel(job)
+            except Exception:
+                pass
+
+
+class Icons:
+    def __init__(self):
+        self.key = min(("1.0", "1.5", "2.0"), key=lambda k: abs(float(k) - S))
+        self.cache = {}
+
+    def __call__(self, name):
+        if name not in self.cache:
+            try:
+                self.cache[name] = tk.PhotoImage(data=ICONS[name][self.key], format="png")
+            except Exception:
+                self.cache[name] = None
+        return self.cache[name]
+
+
+ICON = None
+F = {}
+
+
+def setup_fonts(root):
+    fams = set(tkfont.families(root))
+    ui = next((f for f in ("Segoe UI", "Inter", "Helvetica Neue", "DejaVu Sans") if f in fams), "TkDefaultFont")
+    semi = "Segoe UI Semibold" if "Segoe UI Semibold" in fams else ui
+    w = "normal" if semi != ui else "bold"
+    spec = {"title": (semi, 21, w), "h2": (semi, 13, w), "h3": (semi, 11, w), "body": (ui, 10, "normal"),
+            "bodyb": (semi, 10, w), "small": (ui, 9, "normal"), "smallb": (semi, 9, w), "tiny": (semi, 8, w),
+            "big": (semi, 17, w), "code": (semi, 30, w), "mono": (semi, 15, w)}
+    for k, (fam, size, weight) in spec.items():
+        F[k] = tkfont.Font(root=root, family=fam, size=size, weight=weight)
+
+
+def fit_text(text, font, max_w):
+    if font.measure(text) <= max_w:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid] + "…") <= max_w:
+            lo = mid
         else:
-            self.root.destroy()
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
 
-# Application Entry Point
+
+def ago(ts):
+    if not ts:
+        return ""
+    s = int(time.time() - ts)
+    if s < 45:
+        return "just now"
+    if s < 3600:
+        m = max(1, s // 60)
+        return f"{m} min ago"
+    h = s // 3600
+    return f"{h} hour{'s' if h > 1 else ''} ago"
+
+
+PLATFORM_ICON = {"Steam": "p_steam", "Epic Games": "p_epic", "GOG": "p_gog", "Battle.net": "p_battlenet",
+                 "Riot Games": "p_riot", "EA": "p_ea", "EA/Origin": "p_ea", "Ubisoft": "p_ubisoft",
+                 "Xbox": "p_xbox"}
+
+
+# ---------------------------------------------------------------- widgets
+class Button(tk.Canvas):
+    STYLES = {
+        # fill, hover, text, border
+        "primary": ("#ececee", "#ffffff", "#0c0c0e", None),
+        "secondary": ("#1a1a1e", "#242429", C["text"], C["line"]),
+        "accent": ("#8f4dff", "#a06bff", "#ffffff", None),
+        "ghost": (None, "#1c1c20", C["muted"], None),
+        "danger": ("#1a1a1e", "#2b1717", C["red"], C["line"]),
+    }
+
+    def __init__(self, parent, text, command=None, style="secondary", icon=None, height=36, bg=None, font=None):
+        self.bg = bg or parent["bg"]
+        super().__init__(parent, height=px(height), bg=self.bg, highlightthickness=0, cursor="hand2", bd=0)
+        self.text, self.command, self.style, self.icon_name = text, command, style, icon
+        self.font = font or F["bodyb"]
+        self.h = px(height)
+        self.enabled = True
+        self.loading = False
+        self._spin = 0
+        self._t = 0.0
+        self.anim = Anim(self)
+        self._layout()
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<ButtonPress-1>", lambda e: self._press(True))
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def _layout(self):
+        icon = ICON(self.icon_name) if self.icon_name else None
+        tw = self.font.measure(self.text) if self.text else 0
+        iw = (icon.width() if icon else 0) + (px(8) if icon and self.text else 0)
+        pad = px(16) if self.text else px(10)
+        self.w = pad * 2 + tw + iw
+        self.configure(width=self.w)
+        self._draw()
+
+    def _draw(self, scale=1.0):
+        self.delete("all")
+        fill, hover, fg, border = self.STYLES[self.style]
+        base = fill or self.bg
+        col = mix(base, hover, self._t)
+        if not self.enabled:
+            col, fg = mix(base, self.bg, 0.4), C["faint"] if self.style != "primary" else "#5a5a60"
+        inset = (1 - scale) * self.h / 2
+        round_rect(self, 1 + inset, 1 + inset, self.w - 1 - inset, self.h - 1 - inset, px(9),
+                   fill=col, outline=border or col)
+        icon = ICON(self.icon_name) if self.icon_name else None
+        tw = self.font.measure(self.text) if self.text else 0
+        iw = (icon.width() if icon else 0)
+        gap = px(8) if icon and self.text else 0
+        x = (self.w - (tw + iw + gap)) / 2
+        cy = self.h / 2
+        if self.loading:
+            r = px(7)
+            cx = x + iw / 2 if icon else x - px(4)
+            self.create_arc(cx - r, cy - r, cx + r, cy + r, start=self._spin, extent=270, style="arc",
+                            outline=fg, width=max(1, px(2)))
+        elif icon:
+            self.create_image(x + iw / 2, cy, image=icon)
+        if self.text:
+            self.create_text(x + iw + gap, cy, text=self.text, anchor="w", fill=fg, font=self.font)
+
+    def _hover(self, on):
+        if not self.enabled:
+            return
+        start = self._t
+        end = 1.0 if on else 0.0
+
+        def step(t):
+            self._t = start + (end - start) * t
+            self._draw()
+        self.anim.run("hover", 140, step)
+
+    def _press(self, down):
+        if self.enabled:
+            self._draw(0.96 if down else 1.0)
+
+    def _release(self, e):
+        self._draw()
+        if self.enabled and not self.loading and self.command and 0 <= e.x <= self.w and 0 <= e.y <= self.h:
+            self.command()
+
+    def set_text(self, text):
+        self.text = text
+        self._layout()
+
+    def set_enabled(self, on):
+        self.enabled = on
+        self.configure(cursor="hand2" if on else "arrow")
+        self._draw()
+
+    def set_loading(self, on):
+        self.loading = on
+        if on:
+            self._spinner()
+        else:
+            self._draw()
+
+    def _spinner(self):
+        if not self.loading:
+            return
+        self._spin = (self._spin - 12) % 360
+        try:
+            self._draw()
+            self.after(30, self._spinner)
+        except tk.TclError:
+            pass
+
+
+class Toggle(tk.Canvas):
+    def __init__(self, parent, value=False, command=None, bg=None):
+        self.bg = bg or parent["bg"]
+        super().__init__(parent, width=px(40), height=px(22), bg=self.bg, highlightthickness=0, cursor="hand2")
+        self.value, self.command = value, command
+        self.pos = 1.0 if value else 0.0
+        self.anim = Anim(self)
+        self._draw()
+        self.bind("<Button-1>", lambda e: self.toggle())
+
+    def _draw(self):
+        self.delete("all")
+        w, h = px(40), px(22)
+        track = mix("#3a3a41", "#22c55e", self.pos)
+        round_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=track, outline=track)
+        r = h / 2 - px(3)
+        cx = px(3) + r + (w - 2 * px(3) - 2 * r) * self.pos
+        self.create_oval(cx - r, h / 2 - r, cx + r, h / 2 + r, fill="#ffffff", outline="")
+
+    def set(self, value, animate=True):
+        self.value = value
+        start, end = self.pos, (1.0 if value else 0.0)
+
+        def step(t):
+            self.pos = start + (end - start) * t
+            self._draw()
+        if animate:
+            self.anim.run("knob", 180, step, ease=ease_in_out)
+        else:
+            step(1)
+
+    def toggle(self):
+        self.set(not self.value)
+        if self.command:
+            self.command(self.value)
+
+
+class SearchBox(tk.Canvas):
+    def __init__(self, parent, placeholder, on_change, width=260):
+        super().__init__(parent, width=px(width), height=px(38), bg=parent["bg"], highlightthickness=0)
+        self.w, self.h = px(width), px(38)
+        self.placeholder, self.on_change = placeholder, on_change
+        self.var = tk.StringVar(value=placeholder)
+        self.empty = True
+        self.entry = tk.Entry(self, textvariable=self.var, bd=0, relief="flat", bg=C["input"], fg=C["dim"],
+                              insertbackground=C["text"], font=F["body"], highlightthickness=0)
+        self.focus_t = 0.0
+        self.anim = Anim(self)
+        self._draw()
+        self.create_window(px(38), self.h / 2, window=self.entry, anchor="w", width=self.w - px(48))
+        self.var.trace_add("write", lambda *a: None if self.empty else self.on_change(self.var.get()))
+        self.entry.bind("<FocusIn>", lambda e: self._focus(True))
+        self.entry.bind("<FocusOut>", lambda e: self._focus(False))
+        self.entry.bind("<Escape>", lambda e: (self.var.set(""), self.winfo_toplevel().focus_set()))
+        self.bind("<Button-1>", lambda e: self.entry.focus_set())
+
+    def value(self):
+        return "" if self.empty else self.var.get()
+
+    def _draw(self):
+        self.delete("all")
+        border = mix(C["line"], "#5b5b64", self.focus_t)
+        round_rect(self, 1, 1, self.w - 1, self.h - 1, px(10), fill=C["input"], outline=border)
+        icon = ICON("search")
+        if icon:
+            self.create_image(px(20), self.h / 2, image=icon)
+
+    def _focus(self, on):
+        if on and self.empty:
+            self.empty = False
+            self.var.set("")
+            self.entry.configure(fg=C["text"])
+        elif not on and not self.var.get():
+            self.empty = True
+            self.entry.configure(fg=C["dim"])
+            self.var.set(self.placeholder)
+        start, end = self.focus_t, (1.0 if on else 0.0)
+
+        def step(t):
+            self.focus_t = start + (end - start) * t
+            self._draw()
+        self.anim.run("focus", 160, step)
+
+
+class ListView(tk.Canvas):
+    """Canvas-drawn list/grid: only visible rows are drawn, with hover, smooth scrolling and a
+    staggered entrance animation. In grid mode each "row" holds several cards (see `layout`)."""
+
+    def __init__(self, parent, row_h, render, on_click, empty=None):
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0)
+        self.row_h = px(row_h)
+        self.render, self.on_click, self.empty = render, on_click, empty
+        self.layout = None      # optional fn(items, width) -> rows
+        self.col_w = None       # grid: width of one card cell (for hover per card)
+        self.items, self.rows = [], []
+        self.drawn = set()
+        self.hover = None
+        self.hover_col = None
+        self.anim = Anim(self)
+        self._target = 0
+        self._scrolling = False
+        self._resize_job = None
+        self._last_w = 0
+        self.bind("<Configure>", self._on_resize)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", lambda e: self._set_hover(None, None))
+        self.bind("<Button-1>", self._on_button)
+        self.bind("<Enter>", lambda e: self._bind_wheel(True))
+        self.bind("<Leave>", lambda e: self._bind_wheel(False), add="+")
+
+    def _bind_wheel(self, on):
+        if on:
+            self.bind_all("<MouseWheel>", self._on_wheel)
+            self.bind_all("<Button-4>", lambda e: self._wheel(120))
+            self.bind_all("<Button-5>", lambda e: self._wheel(-120))
+        else:
+            self.unbind_all("<MouseWheel>")
+            self.unbind_all("<Button-4>")
+            self.unbind_all("<Button-5>")
+
+    def set_rows(self, items, animate=True):
+        self.items = items
+        self.hover = self.hover_col = None
+        self._target = 0
+        self.yview_moveto(0)
+        self.redraw(animate=animate)
+
+    def content_h(self):
+        return len(self.rows) * self.row_h
+
+    def redraw(self, animate=False):
+        self.delete("all")
+        self.drawn.clear()
+        w = self.winfo_width()
+        if w < 10:
+            return
+        self._last_w = w
+        self.rows = self.layout(self.items, w - px(12)) if self.layout else self.items
+        if not self.rows:
+            self.configure(scrollregion=(0, 0, w, self.winfo_height()))
+            if self.empty:
+                self.empty(self, w, self.winfo_height())
+            return
+        total = max(self.content_h(), self.winfo_height())
+        self.configure(scrollregion=(0, 0, w, total))
+        self._target = min(self._target, max(0, self.content_h() - self.winfo_height()))
+        self._fill()
+        self._scrollbar()
+        if animate:
+            self._entrance()
+
+    def _range(self):
+        top, h = self.canvasy(0), self.winfo_height()
+        return max(0, int(top // self.row_h) - 1), min(len(self.rows), int((top + h) // self.row_h) + 2)
+
+    def _fill(self):
+        if not self.rows:
+            return
+        first, last = self._range()
+        rw = self._last_w - px(12)
+        for i in range(first, last):
+            if i not in self.drawn:
+                self.render(self, i, self.rows[i], i * self.row_h, rw, i == self.hover)
+                self.drawn.add(i)
+        for i in [i for i in self.drawn if i < first - 4 or i > last + 4]:
+            self.delete(f"r{i}")
+            self.drawn.discard(i)
+        self.tag_raise("sb")
+
+    def redraw_row(self, i):
+        if i in self.drawn and 0 <= i < len(self.rows):
+            self.delete(f"r{i}")
+            self.render(self, i, self.rows[i], i * self.row_h, self._last_w - px(12), i == self.hover)
+
+    def _entrance(self):
+        first, last = self._range()
+        visible = list(range(first, last))
+        off = px(14)
+        state = {i: off for i in visible}
+        for i in visible:
+            self.move(f"r{i}", 0, off)
+
+        def step(t):
+            el = t * (260 + 22 * len(visible))
+            for k, i in enumerate(visible):
+                lt = max(0.0, min(1.0, (el - k * 22) / 260))
+                want = off * (1 - ease_out(lt))
+                d = want - state[i]
+                if d:
+                    self.move(f"r{i}", 0, d)
+                    state[i] = want
+        self.anim.run("enter", 260 + 22 * len(visible), step, ease=lambda t: t)
+
+    def _scrollbar(self):
+        self.delete("sb")
+        h = self.winfo_height()
+        total = self.content_h()
+        if total <= h:
+            return
+        y0 = self.canvasy(0)
+        th = max(px(30), h * h / total)
+        ty = y0 + (h - th) * (y0 / max(1, total - h))
+        x = self._last_w - px(5)
+        round_rect(self, x - px(2), ty + px(2), x + px(2), ty + th - px(2), px(2), fill="#3a3a41", outline="", tags="sb")
+
+    def _on_resize(self, e):
+        if abs(e.width - self._last_w) < 2 and self.rows:
+            self._fill()
+            self._scrollbar()
+            return
+        if self._resize_job:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(40, lambda: self.redraw())
+
+    def _index(self, y):
+        i = int(self.canvasy(y) // self.row_h)
+        return i if 0 <= i < len(self.rows) else None
+
+    def _col(self, x):
+        return int(x // self.col_w) if self.col_w else None
+
+    def _on_motion(self, e):
+        self._set_hover(self._index(e.y), self._col(e.x))
+
+    def _set_hover(self, i, col):
+        if i == self.hover and col == self.hover_col:
+            return
+        old = self.hover
+        self.hover, self.hover_col = i, col
+        if old is not None and old != i:
+            self.redraw_row(old)
+        if i is not None:
+            self.redraw_row(i)
+        self._scrollbar()
+
+    def _on_button(self, e):
+        i = self._index(e.y)
+        if i is not None:
+            self.on_click(i, self.rows[i], e.x, self.canvasy(e.y) - i * self.row_h)
+
+    def _on_wheel(self, e):
+        self._wheel(e.delta)
+
+    def _wheel(self, delta):
+        h = self.winfo_height()
+        total = self.content_h()
+        if total <= h:
+            return
+        step = px(110) * (delta / 120)
+        self._target = max(0, min(total - h, self._target - step))
+        if not self._scrolling:
+            self._scrolling = True
+            self._smooth()
+
+    def _smooth(self):
+        total = max(self.content_h(), self.winfo_height())
+        cur = self.canvasy(0)
+        diff = self._target - cur
+        if abs(diff) < 1:
+            self.yview_moveto(self._target / total)
+            self._scrolling = False
+        else:
+            self.yview_moveto((cur + diff * 0.28) / total)
+            self.after(14, self._smooth)
+        self._fill()
+        self._scrollbar()
+
+
+class Toast:
+    def __init__(self, root):
+        self.root = root
+        self.cv = None
+        self.job = None
+        self.anim = Anim(root)
+
+    def show(self, text, kind="ok", action=None, ms=3800):
+        self.hide(now=True)
+        icon = ICON({"ok": "ok", "warn": "warn", "error": "error", "info": "info", "game": "game"}.get(kind, "info"))
+        font = F["bodyb"]
+        tw = font.measure(text)
+        aw = F["bodyb"].measure(action[0]) + px(24) if action else 0
+        w = px(52) + tw + aw + px(18)
+        h = px(48)
+        cv = self.cv = tk.Canvas(self.root, width=w, height=h, bg=C["bg"], highlightthickness=0)
+        gradient_round(cv, 0, 0, w, h, px(12), "#232328", "#18181b")
+        round_rect(cv, 0, 0, w - 1, h - 1, px(12), outline="#34343a", fill="")
+        if icon:
+            cv.create_image(px(26), h / 2, image=icon)
+        cv.create_text(px(46), h / 2, text=text, anchor="w", fill=C["text"], font=font)
+        if action:
+            ax = px(46) + tw + px(16)
+            cv.create_text(ax + px(4), h / 2, text=action[0], anchor="w", fill=C["accent_hi"], font=F["bodyb"], tags="act")
+            cv.tag_bind("act", "<Button-1>", lambda e: (action[1](), self.hide()))
+            cv.tag_bind("act", "<Enter>", lambda e: cv.configure(cursor="hand2"))
+            cv.tag_bind("act", "<Leave>", lambda e: cv.configure(cursor=""))
+
+        def step(t):
+            cv.place(relx=1.0, rely=1.0, x=-px(22), y=-px(22) + px(30) * (1 - t), anchor="se")
+        self.anim.run("toast", 320, step)
+        self.job = self.root.after(ms, self.hide)
+
+    def hide(self, now=False):
+        if self.job:
+            self.root.after_cancel(self.job)
+            self.job = None
+        cv = self.cv
+        if not cv:
+            return
+        self.cv = None
+        if now:
+            cv.destroy()
+            return
+
+        def step(t):
+            cv.place(relx=1.0, rely=1.0, x=-px(22), y=-px(22) + px(60) * t, anchor="se")
+        self.anim.run("toast_out", 220, step, done=cv.destroy, ease=lambda t: t * t)
+
+
+# ---------------------------------------------------------------- sidebar
+class Sidebar(tk.Canvas):
+    NAV = [("library", "Library", "library"), ("hidden", "Hidden games", "hidden"), ("twitch", "Twitch", "twitch_nav")]
+    W = 236
+
+    def __init__(self, parent, app):
+        super().__init__(parent, width=px(self.W), bg=C["side_bot"], highlightthickness=0, bd=0)
+        self.app = app
+        self.active = "library"
+        self.hover = None
+        self.ind_y = None
+        self.knob = 1.0 if app.settings["detection"] else 0.0
+        self.pulse = 0.0
+        self.anim = Anim(self)
+        self._job = None
+        self.bind("<Configure>", lambda e: self._schedule())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+        self._pulse_loop()
+
+    def _schedule(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(30, self.draw)
+
+    def nav_y(self, i):
+        return px(112) + i * px(44)
+
+    def draw(self):
+        self._job = None
+        self.delete("all")
+        w, h = px(self.W), self.winfo_height()
+        band = max(2, px(4))
+        for y in range(0, h, band):
+            self.create_rectangle(0, y, w, y + band, fill=mix(C["side_top"], C["side_bot"], y / max(1, h)), outline="")
+        self.create_line(w - 1, 0, w - 1, h, fill="#1f1f23")
+        # logo
+        x0, y0, s = px(22), px(26), px(42)
+        gradient_round(self, x0, y0, x0 + s, y0 + s, px(12), "#4a4a52", "#1d1d21")
+        logo = ICON("logo")
+        if logo:
+            self.create_image(x0 + s / 2, y0 + s / 2, image=logo)
+        self.create_text(x0 + s + px(14), y0 + px(13), text="Game Changer", anchor="w", fill=C["text"], font=F["h3"])
+        self.create_text(x0 + s + px(14), y0 + px(31), text="for Twitch", anchor="w", fill=C["dim"], font=F["small"])
+        self.create_text(px(24), px(96), text="MENU", anchor="w", fill=C["faint"], font=F["tiny"])
+        self._draw_nav()
+        self._draw_bottom()
+
+    def _draw_nav(self):
+        self.delete("nav")
+        w = px(self.W)
+        idx = [k for k, _, _ in self.NAV].index(self.active)
+        if self.ind_y is None:
+            self.ind_y = self.nav_y(idx)
+        y = self.ind_y
+        round_rect(self, px(12), y, w - px(12), y + px(38), px(10), fill="#26262b", outline="", tags="nav")
+        round_rect(self, px(12), y + px(10), px(15), y + px(28), px(2), fill=C["text"], outline="", tags="nav")
+        for i, (key, label, icon) in enumerate(self.NAV):
+            ny = self.nav_y(i)
+            on = key == self.active
+            if self.hover == i and not on:
+                round_rect(self, px(12), ny, w - px(12), ny + px(38), px(10), fill="#1d1d21", outline="", tags="nav")
+            img = ICON(icon + ("_on" if on else ""))
+            if img:
+                self.create_image(px(38), ny + px(19), image=img, tags="nav")
+            self.create_text(px(58), ny + px(19), text=label, anchor="w", font=F["bodyb"] if on else F["body"],
+                             fill=C["text"] if on else C["muted"], tags="nav")
+            badge = self.app.nav_badge(key)
+            if badge:
+                bw = F["tiny"].measure(badge) + px(14)
+                round_rect(self, w - px(24) - bw, ny + px(10), w - px(24), ny + px(28), px(9),
+                           fill="#2c2c32", outline="", tags="nav")
+                self.create_text(w - px(24) - bw / 2, ny + px(19), text=badge, fill=C["muted"], font=F["tiny"], tags="nav")
+
+    def _draw_bottom(self):
+        self.delete("bottom")
+        w, h = px(self.W), self.winfo_height()
+        on = self.app.settings["detection"]
+        y0 = h - px(158)
+        gradient_round(self, px(12), y0, w - px(12), y0 + px(96), px(12), "#202025", "#161619", tags="bottom")
+        round_rect(self, px(12), y0, w - px(12), y0 + px(96), px(12), fill="", outline="#2a2a30", tags="bottom")
+        self.create_text(px(26), y0 + px(22), text="Game detection", anchor="w", fill=C["text"], font=F["bodyb"], tags="bottom")
+        # toggle switch
+        tw, th = px(40), px(22)
+        tx, ty = w - px(26) - tw, y0 + px(11)
+        track = mix("#3a3a41", "#22c55e", self.knob)
+        round_rect(self, tx, ty, tx + tw, ty + th, th / 2, fill=track, outline=track, tags=("bottom", "toggle"))
+        r = th / 2 - px(3)
+        cx = tx + px(3) + r + (tw - 2 * px(3) - 2 * r) * self.knob
+        self.create_oval(cx - r, ty + th / 2 - r, cx + r, ty + th / 2 + r, fill="#ffffff", outline="", tags=("bottom", "toggle"))
+        # status line with pulsing dot
+        dy = y0 + px(52)
+        dot = C["green"] if on else C["faint"]
+        self.create_oval(px(26), dy - px(4), px(34), dy + px(4), fill=dot, outline="", tags=("bottom", "dot"))
+        status = "On - watching for games" if on else "Off - nothing is tracked"
+        self.create_text(px(44), dy, text=status, anchor="w", fill=C["muted"], font=F["small"], tags="bottom")
+        playing = self.app.monitor.current if on else None
+        sub = f"Playing {playing}" if playing else ("Uses almost no CPU" if on else "Turn on to auto-switch")
+        self.create_text(px(26), dy + px(22), text=fit_text(sub, F["small"], w - px(56)), anchor="w",
+                         fill=C["dim"], font=F["small"], tags="bottom")
+        # version / update
+        vy = h - px(34)
+        self.create_text(px(24), vy, text=f"v{APP_VERSION}", anchor="w", fill=C["faint"], font=F["small"], tags="bottom")
+        upd = self.app.update_info
+        if upd and upd.get("available"):
+            img = ICON("update")
+            tx = w - px(24)
+            t = self.create_text(tx, vy, text="Update ready", anchor="e", fill=C["green"], font=F["smallb"], tags=("bottom", "upd"))
+            if img:
+                bx = self.bbox(t)
+                self.create_image(bx[0] - px(10), vy, image=img, tags=("bottom", "upd"))
+        else:
+            self.create_text(w - px(24), vy, text="Check for updates", anchor="e", fill=C["dim"],
+                             font=F["small"], tags=("bottom", "upd"))
+
+    def _pulse_loop(self):
+        # gentle "live" pulse around the detection dot (~11 fps, paused while hidden)
+        if self.app.settings["detection"] and self.app.visible and self.winfo_height() > px(200):
+            self.pulse = (self.pulse + 0.04) % 1.0
+            self.delete("pulse")
+            dy = self.winfo_height() - px(158) + px(52)
+            pr = px(4) + px(6) * self.pulse
+            self.create_oval(px(30) - pr, dy - pr, px(30) + pr, dy + pr, outline="",
+                             fill=mix("#1f6f4a", "#1b1b1f", self.pulse), tags=("bottom", "pulse"))
+            self.tag_raise("dot")
+        elif self.find_withtag("pulse"):
+            self.delete("pulse")
+        self.after(90, self._pulse_loop)
+
+    def set_active(self, key):
+        if key == self.active:
+            return
+        idx = [k for k, _, _ in self.NAV].index(key)
+        self.active = key
+        start, end = self.ind_y or self.nav_y(idx), self.nav_y(idx)
+
+        def step(t):
+            self.ind_y = start + (end - start) * t
+            self._draw_nav()
+        self.anim.run("ind", 240, step, ease=ease_in_out)
+
+    def animate_toggle(self, on):
+        start, end = self.knob, (1.0 if on else 0.0)
+
+        def step(t):
+            self.knob = start + (end - start) * t
+            self._draw_bottom()
+        self.anim.run("knob", 200, step, ease=ease_in_out)
+
+    def _nav_at(self, x, y):
+        for i in range(len(self.NAV)):
+            ny = self.nav_y(i)
+            if px(12) <= x <= px(self.W) - px(12) and ny <= y <= ny + px(38):
+                return i
+        return None
+
+    def _motion(self, e):
+        i = self._nav_at(e.x, e.y)
+        self._set_hover(i)
+        hit = set(self.find_overlapping(e.x, e.y, e.x, e.y))
+        over = i is not None or bool(hit & (set(self.find_withtag("toggle")) | set(self.find_withtag("upd"))))
+        self.configure(cursor="hand2" if over else "")
+
+    def _set_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            self._draw_nav()
+
+    def _click(self, e):
+        i = self._nav_at(e.x, e.y)
+        if i is not None:
+            self.app.show_page(self.NAV[i][0])
+            return
+        hit = set(self.find_overlapping(e.x - 2, e.y - 2, e.x + 2, e.y + 2))
+        if hit & set(self.find_withtag("toggle")):
+            self.app.set_detection(not self.app.settings["detection"])
+        elif hit & set(self.find_withtag("upd")):
+            self.app.on_update_click()
+
+
+# ---------------------------------------------------------------- pages
+class Page(tk.Frame):
+    def __init__(self, parent, app, title, subtitle=""):
+        super().__init__(parent, bg=C["bg"])
+        self.app = app
+        head = tk.Frame(self, bg=C["bg"])
+        head.pack(fill="x", padx=px(32), pady=(px(28), px(16)))
+        self.head = head
+        left = tk.Frame(head, bg=C["bg"])
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text=title, font=F["title"], bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        self.subtitle = tk.Label(left, text=subtitle, font=F["body"], bg=C["bg"], fg=C["dim"])
+        self.subtitle.pack(anchor="w", pady=(px(2), 0))
+        self.actions = tk.Frame(head, bg=C["bg"])
+        self.actions.pack(side="right")
+
+    def on_show(self):
+        pass
+
+
+class LibraryPage(Page):
+    def __init__(self, parent, app):
+        super().__init__(parent, app, "Library")
+        self.add_btn = Button(self.actions, "Add game", app.add_game_dialog, icon="plus")
+        self.add_btn.pack(side="left", padx=(0, px(10)))
+        self.scan_btn = Button(self.actions, "Scan for games", app.scan, style="primary", icon="scan")
+        self.scan_btn.pack(side="left")
+
+        self.card = tk.Canvas(self, height=px(104), bg=C["bg"], highlightthickness=0)
+        self.card.pack(fill="x", padx=px(32))
+        self.card.bind("<Configure>", lambda e: self.draw_card())
+        self.glow = 0.0
+        self.anim = Anim(self)
+
+        bar = tk.Frame(self, bg=C["bg"])
+        bar.pack(fill="x", padx=px(32), pady=(px(20), px(12)))
+        self.search = SearchBox(bar, "Search your games", lambda v: self.apply_filter())
+        self.search.pack(side="left")
+        self.view_toggle = tk.Canvas(bar, width=px(78), height=px(38), bg=C["bg"], highlightthickness=0, cursor="hand2")
+        self.view_toggle.pack(side="right", padx=(px(10), 0))
+        self.view_toggle.bind("<Button-1>", lambda e: self.set_view("list" if e.x < px(39) else "grid"))
+        self.chips = tk.Canvas(bar, height=px(38), bg=C["bg"], highlightthickness=0)
+        self.chips.pack(side="left", fill="x", expand=True, padx=(px(14), 0))
+        self.chips.bind("<Configure>", lambda e: self.draw_chips())
+        self.chips.bind("<Button-1>", self._chip_click)
+        self.chips.bind("<Motion>", self._chip_motion)
+        self.chips.bind("<Leave>", lambda e: self._chip_hover(None))
+        self.platform = "All"
+        self.chip_hover = None
+        self.chip_boxes = []
+        self.overflow = []
+
+        self.list = ListView(self, 64, self.render_row, self.row_click, empty=self.render_empty)
+        self.list.pack(fill="both", expand=True, padx=(px(32), px(20)), pady=(0, px(16)))
+        self.filtered = []
+        self.grid_cell = px(self.CARD_W + self.CARD_GAP)
+        self.set_view(app.settings.get("view", "list"), initial=True)
+
+    # -- list / grid switch
+    CARD_W, CARD_H, CARD_GAP, NAME_H = 150, 200, 18, 54
+
+    def draw_view_toggle(self):
+        cv = self.view_toggle
+        cv.delete("all")
+        w, h = px(78), px(38)
+        round_rect(cv, 1, 1, w - 1, h - 1, px(10), fill=C["input"], outline=C["line"])
+        for k, (mode, icon) in enumerate((("list", "view_list"), ("grid", "view_grid"))):
+            x0 = px(4) + k * px(35)
+            on = self.view == mode
+            if on:
+                round_rect(cv, x0, px(4), x0 + px(35), h - px(4), px(8), fill="#2a2a30", outline="")
+            img = ICON(icon + ("_on" if on else ""))
+            if img:
+                cv.create_image(x0 + px(17.5), h / 2, image=img)
+
+    def set_view(self, mode, initial=False):
+        if not initial and mode == self.view:
+            return
+        self.view = mode
+        if not initial:
+            self.app.set_setting("view", mode)
+        lv = self.list
+        if mode == "grid":
+            lv.row_h = px(self.CARD_H + self.NAME_H + self.CARD_GAP + 4)
+            lv.col_w = px(self.CARD_W + self.CARD_GAP)
+            lv.layout = self.grid_layout
+            lv.render = self.render_grid_row
+        else:
+            lv.row_h = px(64)
+            lv.col_w = None
+            lv.layout = None
+            lv.render = self.render_row
+        self.draw_view_toggle()
+        if not initial:
+            self.apply_filter()
+
+    def grid_layout(self, items, width):
+        """As many cards per row as fit; spare space is spread evenly between them."""
+        cw, gap = px(self.CARD_W), px(self.CARD_GAP)
+        cols = max(1, int((width + gap) // (cw + gap)))
+        self.grid_cell = (width - cw) / (cols - 1) if cols > 1 else cw + gap
+        self.list.col_w = self.grid_cell
+        return [items[i:i + cols] for i in range(0, len(items), cols)]
+
+    def render_grid_row(self, cv, i, games, y, w, hover):
+        tag = f"r{i}"
+        cw, ch = px(self.CARD_W), px(self.CARD_H)
+        cell = self.grid_cell
+        for c, g in enumerate(games):
+            hov = hover and self.list.hover_col == c
+            x = c * cell
+            top = y + px(4) - (px(4) if hov else 0)
+            img = self.app.art.get("cover", g)
+            if img:
+                cv.create_image(x, top, image=img, anchor="nw", tags=tag)
+                mask_corners(cv, x, top, x + cw, top + ch, px(12), C["bg"], tag)
+            else:
+                self._fallback_cover(cv, g, x, top, cw, ch, tag)
+            round_rect(cv, x, top, x + cw, top + ch, px(12), fill="", outline=("#7a7a84" if hov else "#26262b"), tags=tag)
+            if g.name in self.app.running_names:
+                pw = F["tiny"].measure("PLAYING") + px(26)
+                round_rect(cv, x + px(8), top + px(8), x + px(8) + pw, top + px(30), px(11), fill="#0f2a1e", outline="#1f6f4a", tags=tag)
+                cv.create_oval(x + px(15), top + px(16), x + px(21), top + px(22), fill=C["green"], outline="", tags=tag)
+                cv.create_text(x + px(26), top + px(19), text="PLAYING", anchor="w", fill=C["green"], font=F["tiny"], tags=tag)
+            if hov:
+                bx, by = x + cw - px(22), top + px(22)
+                cv.create_oval(bx - px(15), by - px(15), bx + px(15), by + px(15), fill="#0c0c0e", outline="#3a3a41", tags=tag)
+                hide = ICON("hide_row_hover")
+                if hide:
+                    cv.create_image(bx, by, image=hide, tags=tag)
+            cv.create_text(x + px(2), top + ch + px(17), text=fit_text(g.name, F["bodyb"], cw - px(4)), anchor="w",
+                           fill=C["text"], font=F["bodyb"], tags=tag)
+            ix = x + px(2)
+            for p in (g.platforms or ["Other"])[:5]:
+                if p == "Other":
+                    cv.create_text(ix, top + ch + px(38), text="Added by you", anchor="w", fill=C["dim"], font=F["tiny"], tags=tag)
+                    ix += F["tiny"].measure("Added by you") + px(8)
+                    continue
+                icon = ICON(PLATFORM_ICON.get(p, "p_other"))
+                if icon:
+                    cv.create_image(ix + icon.width() / 2, top + ch + px(38), image=icon, tags=tag)
+                    ix += icon.width() + px(8)
+
+    COVER_TONES = [("#3a3a42", "#121215"), ("#34363e", "#111214"), ("#3c383c", "#141214"),
+                   ("#363a3e", "#121416"), ("#3b3b3b", "#131313"), ("#38363f", "#131217")]
+
+    def _fallback_cover(self, cv, g, x, top, cw, ch, tag):
+        """A tidy generated cover for games without art."""
+        a, b = self.COVER_TONES[zlib.crc32(g.name.encode()) % len(self.COVER_TONES)]
+        gradient_round(cv, x, top, x + cw, top + ch, px(12), a, b, tags=tag, step=max(2, px(3)))
+        letter = next((ch_ for ch_ in g.name if ch_.isalnum()), "?").upper()
+        cv.create_text(x + cw / 2, top + ch / 2 - px(18), text=letter, fill="#62626b", font=F["code"], tags=tag)
+        name = g.name if len(g.name) <= 38 else g.name[:36].rstrip() + "…"
+        cv.create_text(x + cw / 2, top + ch - px(36), text=name, width=cw - px(20), justify="center",
+                       fill=C["muted"], font=F["smallb"], tags=tag)
+
+    # -- "get started" checklist (shown until Twitch, games and detection are all set up)
+    def draw_setup(self, cv, w, h):
+        app = self.app
+        gradient_round(cv, 0, 0, w, h, px(16), "#221d2b", "#131316")
+        round_rect(cv, 0, 0, w - 1, h - 1, px(16), fill="", outline="#2f2840")
+        cv.create_text(px(24), h / 2 - px(13), text="GET STARTED", anchor="w", fill=C["accent_hi"], font=F["tiny"])
+        cv.create_text(px(24), h / 2 + px(9), text="3 quick steps", anchor="w", fill=C["text"], font=F["h2"])
+        n = len(app.games)
+        steps = [
+            (app.twitch.connected, "Connect Twitch",
+             f"Signed in as {app.twitch.login}" if app.twitch.connected else "Approve once on twitch.tv",
+             "Connect", app.start_connect),
+            (bool(n), "Find your games",
+             f"{n} game{'s' if n != 1 else ''} in your library" if n else ("Scanning…" if app.scanning else "Scan this PC - takes seconds"),
+             None if app.scanning else "Scan", app.scan),
+            (app.settings["detection"], "Turn on detection",
+             "Watching for games" if app.settings["detection"] else "Switches your category for you",
+             "Turn on", lambda: app.set_detection(True)),
+        ]
+        x0 = px(176)
+        cw = (w - x0 - px(12)) / 3
+        next_done = False
+        for i, (done, title, sub, action, fn) in enumerate(steps):
+            x = x0 + i * cw
+            cv.create_line(x - px(10), px(24), x - px(10), h - px(24), fill="#2a2a30")
+            cy = h / 2 - px(26)
+            r = px(11)
+            if done:
+                cv.create_oval(x + px(6), cy - r, x + px(6) + 2 * r, cy + r, fill=C["green"], outline="")
+                img = ICON("check_dark")
+                if img:
+                    cv.create_image(x + px(6) + r, cy, image=img)
+            else:
+                cv.create_oval(x + px(6), cy - r, x + px(6) + 2 * r, cy + r, fill="", outline="#4a4a52", width=max(1, px(1.5)))
+                cv.create_text(x + px(6) + r, cy, text=str(i + 1), fill=C["muted"], font=F["smallb"])
+            tx = x + px(6) + 2 * r + px(10)
+            cv.create_text(tx, cy, text=title, anchor="w", fill=C["text"] if not done else C["muted"], font=F["h3"])
+            cv.create_text(tx, cy + px(21), text=fit_text(sub, F["small"], cw - (tx - x) - px(10)), anchor="w",
+                           fill=C["green"] if done else C["dim"], font=F["small"])
+            if not done and action and not next_done:  # one clear "do this next" button
+                next_done = True
+                tag = f"act{i}"
+                bw = F["smallb"].measure(action) + px(26)
+                by = cy + px(52)
+                round_rect(cv, tx, by - px(13), tx + bw, by + px(13), px(13), fill="#ececee", outline="", tags=tag)
+                cv.create_text(tx + bw / 2, by, text=action, fill="#0c0c0e", font=F["smallb"], tags=tag)
+                cv.tag_bind(tag, "<Button-1>", lambda e, f=fn: f())
+                cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+                cv.tag_bind(tag, "<Leave>", lambda e: cv.configure(cursor=""))
+
+    # -- now playing card
+    def draw_card(self):
+        cv = self.card
+        cv.delete("all")
+        app = self.app
+        h = px(104) if app.setup_complete() else px(128)
+        if int(cv.cget("height")) != h:
+            cv.configure(height=h)
+        w = cv.winfo_width()
+        if w < 50:
+            return
+        if not app.setup_complete():
+            self.draw_setup(cv, w, h)
+            return
+        gradient_round(cv, 0, 0, w, h, px(16), C["card_top"], C["card_bot"])
+        border = mix("#2a2a30", "#22c55e", self.glow)
+        round_rect(cv, 0, 0, w - 1, h - 1, px(16), fill="", outline=border, width=max(1, px(1.5 if self.glow else 1)))
+        game = app.monitor.current if app.settings["detection"] else None
+        # icon tile
+        tx, ty, ts = px(22), (h - px(56)) / 2, px(56)
+        tile_top, tile_bot = ("#2f6b51", "#173528") if game else ("#33333a", "#1d1d21")
+        gradient_round(cv, tx, ty, tx + ts, ty + ts, px(14), tile_top, tile_bot)
+        gobj = next((g for g in app.games if g.name == game), None) if game else None
+        img = (app.art.get("icon", gobj) if gobj else None) or ICON("game" if game else ("chat" if app.settings["detection"] else "game_dim"))
+        if img:
+            cv.create_image(tx + ts / 2, ty + ts / 2, image=img)
+        x = tx + ts + px(18)
+        if not app.settings["detection"]:
+            label, title, title_col = "GAME DETECTION IS OFF", "Turn it on to switch categories automatically", C["muted"]
+        elif game:
+            label, title, title_col = "NOW PLAYING", game, C["text"]
+        else:
+            label, title, title_col = "NOW PLAYING", "No game running", C["muted"]
+        right_w = px(270)
+        cv.create_text(x, h / 2 - px(14), text=label, anchor="w", fill=C["green"] if game else C["dim"], font=F["tiny"])
+        cv.create_text(x, h / 2 + px(9), text=fit_text(title, F["big"], w - x - right_w - px(20)), anchor="w",
+                       fill=title_col, font=F["big"])
+        # right side: Twitch category
+        rx = w - right_w
+        cv.create_line(rx - px(18), px(22), rx - px(18), h - px(22), fill="#2a2a30")
+        cv.create_text(rx, h / 2 - px(20), text="TWITCH CATEGORY", anchor="w", fill=C["dim"], font=F["tiny"])
+        st = app.category_status
+        tw = ICON("twitch_btn")
+        cat_text = st.get("name") or "Unknown"
+        if not app.twitch.connected:
+            cat_text, sub, sub_col = "Not connected", "Open the Twitch tab to connect", C["amber"]
+        elif st.get("busy"):
+            sub, sub_col = "Updating…", C["accent_hi"]
+        elif st.get("error"):
+            sub, sub_col = st["error"], C["red"]
+        else:
+            sub = f"Updated {ago(st['at'])}" if st.get("at") else "Will change when a game starts"
+            sub_col = C["dim"]
+        ix = rx
+        if tw:
+            cv.create_image(rx + tw.width() / 2, h / 2 + px(2), image=tw)
+            ix = rx + tw.width() + px(8)
+        cv.create_text(ix, h / 2 + px(2), text=fit_text(cat_text, F["h3"], right_w - px(40)), anchor="w",
+                       fill=C["text"] if app.twitch.connected else C["muted"], font=F["h3"])
+        cv.create_text(rx, h / 2 + px(24), text=fit_text(sub, F["small"], right_w - px(20)), anchor="w",
+                       fill=sub_col, font=F["small"])
+
+    def flash_card(self):
+        def step(t):
+            self.glow = math.sin(t * math.pi * 3) ** 2 * (1 - t) + (1 - t) * 0.2
+            self.draw_card()
+        self.anim.run("glow", 1600, step, done=lambda: (setattr(self, "glow", 0.0), self.draw_card()), ease=lambda t: t)
+
+    # -- platform chips
+    def draw_chips(self):
+        cv = self.chips
+        cv.delete("all")
+        counts = {}
+        for g in self.app.games:
+            for p in g.platforms:
+                counts[p] = counts.get(p, 0) + 1
+        items = [("All", len(self.app.games))] + sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if self.platform not in dict(items):
+            self.platform = "All"
+        h, gap, avail = px(38), px(8), cv.winfo_width()
+
+        def chip_w(name, n):
+            icon = None if name in ("All", "+") else ICON(PLATFORM_ICON.get(name, "p_other"))
+            label = f"+{n} more" if name == "+" else f"{name}  {n}"
+            return F["smallb"].measure(label) + px(24) + (icon.width() + px(6) if icon else 0)
+
+        widths = [chip_w(*it) for it in items]
+        shown = len(items)
+        while shown > 1 and sum(widths[:shown]) + gap * shown + (chip_w("+", len(items) - shown) if shown < len(items) else 0) > avail:
+            shown -= 1
+        visible, self.overflow = items[:shown], items[shown:]
+        if any(n == self.platform for n, _ in self.overflow) and len(visible) > 1:  # keep the selected chip visible
+            sel = next(it for it in self.overflow if it[0] == self.platform)
+            self.overflow = [visible[-1]] + [it for it in self.overflow if it is not sel]
+            visible = visible[:-1] + [sel]
+        if self.overflow:
+            visible.append(("+", len(self.overflow)))
+        x = 0
+        self.chip_boxes = []
+        for name, n in visible:
+            on = name == self.platform
+            icon = None if name in ("All", "+") else ICON(PLATFORM_ICON.get(name, "p_other"))
+            label = f"+{n} more" if name == "+" else ("Added by you" if name == "Other" else name) + f"  {n}"
+            w = F["smallb"].measure(label) + px(24) + (icon.width() + px(6) if icon else 0)
+            fill = "#ececee" if on else ("#26262b" if self.chip_hover == name else C["input"])
+            round_rect(cv, x, px(3), x + w, h - px(3), (h - px(6)) / 2, fill=fill, outline=fill if on else C["line"])
+            cx = x + px(12)
+            if icon:
+                if on:  # dark disc so the white logo stays visible on the light chip
+                    cv.create_oval(cx - px(2), h / 2 - icon.height() / 2 - px(2), cx + icon.width() + px(2),
+                                   h / 2 + icon.height() / 2 + px(2), fill="#0c0c0e", outline="")
+                cv.create_image(cx + icon.width() / 2, h / 2, image=icon)
+                cx += icon.width() + px(6)
+            cv.create_text(cx, h / 2, text=label, anchor="w", font=F["smallb"], fill="#0c0c0e" if on else C["muted"])
+            self.chip_boxes.append((x, x + w, name))
+            x += w + gap
+
+    def _chip_at(self, x):
+        return next((n for a, b, n in self.chip_boxes if a <= x <= b), None)
+
+    def _chip_motion(self, e):
+        self._chip_hover(self._chip_at(e.x))
+
+    def _chip_hover(self, name):
+        if name != self.chip_hover:
+            self.chip_hover = name
+            self.chips.configure(cursor="hand2" if name else "")
+            self.draw_chips()
+
+    def _chip_click(self, e):
+        name = self._chip_at(e.x)
+        if name == "+":
+            menu = tk.Menu(self, tearoff=0, bg=C["input"], fg=C["text"], activebackground="#2a2a30",
+                           activeforeground=C["text"], bd=0, relief="flat", font=F["body"])
+            for pname, n in self.overflow:
+                label = "Added by you" if pname == "Other" else pname
+                menu.add_command(label=f"{label}   {n}", command=lambda p=pname: self._select_platform(p))
+            x0 = next(a for a, b, n in self.chip_boxes if n == "+")
+            menu.tk_popup(self.chips.winfo_rootx() + x0, self.chips.winfo_rooty() + px(40))
+        elif name:
+            self._select_platform(name)
+
+    def _select_platform(self, name):
+        if name != self.platform:
+            self.platform = name
+            self.draw_chips()
+            self.apply_filter()
+
+    # -- list
+    def apply_filter(self, animate=True):
+        q = self.search.value().strip().lower()
+        self.filtered = [g for g in self.app.games
+                         if (not q or q in g.name.lower()) and (self.platform == "All" or self.platform in g.platforms)]
+        self.list.set_rows(self.filtered, animate=animate)
+        self.update_subtitle()
+
+    def update_subtitle(self, text=None):
+        if text:
+            self.subtitle.configure(text=text, fg=C["muted"])
+            return
+        n = len(self.app.games)
+        if not n:
+            t = "No games yet - scan your PC to find them"
+        elif len(self.filtered) != n:
+            t = f"Showing {len(self.filtered)} of {n} games"
+        else:
+            plats = len({p for g in self.app.games for p in g.platforms})
+            t = f"{n} game{'s' if n != 1 else ''} found on {plats} platform{'s' if plats != 1 else ''}"
+        self.subtitle.configure(text=t, fg=C["dim"])
+
+    def render_row(self, cv, i, g, y, w, hover):
+        tag = f"r{i}"
+        h = cv.row_h - px(8)
+        playing = g.name in self.app.running_names
+        fill = C["hover"] if hover else C["card"]
+        round_rect(cv, 0, y, w, y + h, px(12), fill=fill, outline=("#2e2e34" if hover else fill), tags=tag)
+        # monogram tile
+        ts = px(36)
+        tx, ty = px(14), y + (h - ts) / 2
+        round_rect(cv, tx, ty, tx + ts, ty + ts, px(10), fill=("#1f4a37" if playing else "#222226"), outline="", tags=tag)
+        icon = self.app.art.get("icon", g)
+        if icon:
+            cv.create_image(tx + ts / 2, ty + ts / 2, image=icon, tags=tag)
+        else:
+            letter = next((ch for ch in g.name if ch.isalnum()), "?").upper()
+            cv.create_text(tx + ts / 2, ty + ts / 2, text=letter, fill=(C["green"] if playing else C["muted"]),
+                           font=F["h3"], tags=tag)
+        x = tx + ts + px(14)
+        right = px(130) if playing else px(56)
+        cv.create_text(x, y + h / 2 - px(9), text=fit_text(g.name, F["h3"], w - x - right), anchor="w",
+                       fill=C["text"], font=F["h3"], tags=tag)
+        # platform chips
+        cx = x
+        cy = y + h / 2 + px(11)
+        for p in (g.platforms or ["Other"])[:4]:
+            icon = ICON(PLATFORM_ICON.get(p, "p_other"))
+            label = "Added by you" if (p == "Other" and g.manual) else p
+            lw = F["tiny"].measure(label)
+            cw = lw + px(14) + (icon.width() + px(5) if icon else 0)
+            round_rect(cv, cx, cy - px(9), cx + cw, cy + px(9), px(9), fill=C["chip"], outline="", tags=tag)
+            ix = cx + px(7)
+            if icon:
+                cv.create_image(ix + icon.width() / 2, cy, image=icon, tags=tag)
+                ix += icon.width() + px(5)
+            cv.create_text(ix, cy, text=label, anchor="w", fill=C["muted"], font=F["tiny"], tags=tag)
+            cx += cw + px(6)
+        # right side
+        if playing:
+            pw = px(84)
+            px0 = w - px(56) - pw
+            round_rect(cv, px0, y + h / 2 - px(12), px0 + pw, y + h / 2 + px(12), px(12), fill=C["green_bg"], outline="", tags=tag)
+            cv.create_oval(px0 + px(11), y + h / 2 - px(4), px0 + px(19), y + h / 2 + px(4), fill=C["green"], outline="", tags=tag)
+            cv.create_text(px0 + px(26), y + h / 2, text="Playing", anchor="w", fill=C["green"], font=F["smallb"], tags=tag)
+        if hover:
+            bx = w - px(30)
+            round_rect(cv, bx - px(16), y + h / 2 - px(16), bx + px(16), y + h / 2 + px(16), px(9),
+                       fill="#26262b", outline="", tags=tag)
+            img = ICON("hide_row_hover")
+            if img:
+                cv.create_image(bx, y + h / 2, image=img, tags=tag)
+
+    def render_empty(self, cv, w, h):
+        cy = max(px(120), h / 2 - px(40))
+        img = ICON("empty")
+        if img:
+            cv.create_image(w / 2, cy - px(36), image=img)
+        if self.app.games:
+            title, sub = "No games match", "Try a different search or platform."
+        else:
+            title, sub = "No games yet", "Click “Scan for games” to find everything installed on this PC."
+        cv.create_text(w / 2, cy + px(10), text=title, fill=C["text"], font=F["h2"])
+        cv.create_text(w / 2, cy + px(36), text=sub, fill=C["dim"], font=F["body"])
+
+    def row_click(self, i, g, x, y):
+        if self.view == "grid":
+            cell, cw = self.grid_cell, px(self.CARD_W)
+            c = int(x // cell)
+            if c >= len(g):
+                return
+            lx, ly = x - c * cell, y
+            if lx > cw:
+                return
+            if lx >= cw - px(40) and ly <= px(44):
+                self.app.hide_game(g[c])
+            return
+        w = self.list._last_w - px(12)
+        if x >= w - px(48):
+            self.app.hide_game(g)
+
+    def on_show(self):
+        self.draw_card()
+
+
+class HiddenPage(Page):
+    def __init__(self, parent, app):
+        super().__init__(parent, app, "Hidden games",
+                         "Hidden games are never tracked. Restore one, then scan again to bring it back.")
+        self.list = ListView(self, 60, self.render_row, self.row_click, empty=self.render_empty)
+        self.list.pack(fill="both", expand=True, padx=(px(32), px(20)), pady=(px(4), px(16)))
+
+    def on_show(self):
+        names = sorted(self.app.excluded_names(), key=str.lower)
+        self.list.set_rows(names)
+
+    def render_row(self, cv, i, name, y, w, hover):
+        tag = f"r{i}"
+        h = cv.row_h - px(8)
+        fill = C["hover"] if hover else C["card"]
+        round_rect(cv, 0, y, w, y + h, px(12), fill=fill, outline=("#2e2e34" if hover else fill), tags=tag)
+        img = ICON("hide_row")
+        if img:
+            cv.create_image(px(28), y + h / 2, image=img, tags=tag)
+        cv.create_text(px(52), y + h / 2, text=fit_text(name, F["h3"], w - px(200)), anchor="w", fill=C["text"],
+                       font=F["h3"], tags=tag)
+        bw = px(96)
+        bx = w - px(14) - bw
+        round_rect(cv, bx, y + h / 2 - px(15), bx + bw, y + h / 2 + px(15), px(9),
+                   fill=("#2c2c32" if hover else "#1f1f23"), outline="", tags=tag)
+        r = ICON("restore")
+        if r:
+            cv.create_image(bx + px(20), y + h / 2, image=r, tags=tag)
+        cv.create_text(bx + px(34), y + h / 2, text="Restore", anchor="w", fill=C["text"], font=F["smallb"], tags=tag)
+
+    def render_empty(self, cv, w, h):
+        cy = max(px(120), h / 2 - px(40))
+        img = ICON("empty")
+        if img:
+            cv.create_image(w / 2, cy - px(36), image=img)
+        cv.create_text(w / 2, cy + px(10), text="Nothing hidden", fill=C["text"], font=F["h2"])
+        cv.create_text(w / 2, cy + px(36), text="Hover a game in your library and click the eye icon to hide it.",
+                       fill=C["dim"], font=F["body"])
+
+    def row_click(self, i, name, x, y):
+        if x >= self.list._last_w - px(12) - px(120):
+            self.app.restore_game(name)
+            self.on_show()
+
+
+class TwitchPage(Page):
+    def __init__(self, parent, app):
+        super().__init__(parent, app, "Twitch", "Connect once - the app keeps you signed in and refreshes it safely.")
+        self.card = tk.Canvas(self, height=px(210), bg=C["bg"], highlightthickness=0)
+        self.card.pack(fill="x", padx=px(32))
+        self.card.bind("<Configure>", lambda e: self.draw())
+        self.error = None        # reason the last sign-in attempt failed
+        self.btns = tk.Frame(self, bg=C["bg"])
+        self.btns.pack(fill="x", padx=px(32), pady=(px(14), px(8)))
+        self.spin = 0
+        self.device = None       # device-flow data while signing in
+        self.cancel = None
+        self.anim = Anim(self)
+
+        sec = tk.Frame(self, bg=C["bg"])
+        sec.pack(fill="x", padx=px(32), pady=(px(18), 0))
+        tk.Label(sec, text="BEHAVIOUR", font=F["tiny"], bg=C["bg"], fg=C["faint"]).pack(anchor="w", pady=(0, px(8)))
+        self._setting_row(sec, "Switch to Just Chatting when I close a game",
+                          "Off = keep the last game's category until you start another one.", "back_to_chatting")
+        self._setting_row(sec, "Show a notification when a game is detected",
+                          "Silent Windows notification while the app is in the tray.", "notifications")
+
+        about = tk.Frame(self, bg=C["bg"])
+        about.pack(fill="x", padx=px(32), pady=(px(22), 0))
+        tk.Label(about, text="ABOUT", font=F["tiny"], bg=C["bg"], fg=C["faint"]).pack(anchor="w", pady=(0, px(8)))
+        row = tk.Frame(about, bg=C["bg"])
+        row.pack(fill="x")
+        tk.Label(row, text=f"{APP_NAME} {APP_VERSION}", font=F["body"], bg=C["bg"], fg=C["muted"]).pack(side="left")
+        Button(row, "Send feedback", lambda: webbrowser.open(FEEDBACK_URL), style="ghost", height=32).pack(side="right")
+        Button(row, "Check for updates", app.on_update_click, height=32).pack(side="right", padx=(0, px(8)))
+
+    def _setting_row(self, parent, title, sub, key):
+        row = tk.Frame(parent, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
+        row.pack(fill="x", pady=(0, px(8)))
+        inner = tk.Frame(row, bg=C["card"])
+        inner.pack(fill="x", padx=px(16), pady=px(12))
+        txt = tk.Frame(inner, bg=C["card"])
+        txt.pack(side="left", fill="x", expand=True)
+        tk.Label(txt, text=title, font=F["bodyb"], bg=C["card"], fg=C["text"]).pack(anchor="w")
+        tk.Label(txt, text=sub, font=F["small"], bg=C["card"], fg=C["dim"]).pack(anchor="w")
+        Toggle(inner, self.app.settings[key], lambda v, k=key: self.app.set_setting(k, v), bg=C["card"]).pack(side="right")
+
+    ERRORS = {
+        "denied": ("You declined on Twitch", "No problem - nothing was changed. Try again whenever you're ready."),
+        "expired": ("The code expired", "Codes last about 30 minutes. Get a fresh one - it only takes a second."),
+        "offline": ("Can't reach Twitch", "Check your internet connection, then try again."),
+        "twitch": ("Twitch had a problem", "Twitch didn't accept the request. Please try again in a moment."),
+        "wrong_token": ("That sign-in can't be used", "Twitch didn't grant the permission we need. Try again and click Authorize."),
+    }
+
+    def on_show(self):
+        self.draw()
+        if self.app.twitch.connected and not self.device:
+            self.app.refresh_current_category()
+
+    def draw(self):
+        cv = self.card
+        cv.delete("all")
+        w, h = cv.winfo_width(), px(210)
+        if w < 50:
+            return
+        gradient_round(cv, 0, 0, w, h, px(16), "#231d2e", "#141417")
+        round_rect(cv, 0, 0, w - 1, h - 1, px(16), fill="", outline="#2f2840")
+        tw = ICON("twitch")
+        if tw:
+            cv.create_image(px(40), px(40), image=tw)
+        for c in self.btns.winfo_children():
+            c.destroy()
+        if self.device:
+            self._draw_waiting(cv, w)
+        elif self.error:
+            self._draw_error(cv, w)
+        elif self.app.twitch.connected:
+            self._draw_connected(cv, w)
+        else:
+            self._draw_intro(cv, w)
+
+    def _bullet(self, cv, x, y, icon, text, color=None):
+        img = ICON(icon)
+        if img:
+            cv.create_image(x + img.width() / 2, y, image=img)
+        cv.create_text(x + px(26), y, text=text, anchor="w", fill=color or C["muted"], font=F["small"])
+
+    def _draw_intro(self, cv, w):
+        tx = px(68)
+        cv.create_text(tx, px(32), text="Connect your Twitch account", anchor="w", fill=C["text"], font=F["h2"])
+        cv.create_text(tx, px(56), text="Takes about 10 seconds. You approve it on twitch.tv - this app never sees your password.",
+                       anchor="w", fill=C["muted"], font=F["body"])
+        self._bullet(cv, tx, px(96), "shield", "One permission only. Twitch calls it “Manage your broadcast” - "
+                     "the app uses it just to change your category.")
+        self._bullet(cv, tx, px(124), "lock", "Sign-in happens in your browser. No password or secret key is stored in this app.")
+        self._bullet(cv, tx, px(152), "key", "Your sign-in is encrypted for your Windows account and never leaves this PC.")
+        if self.app.twitch.lost_login:
+            self._bullet(cv, tx, px(184), "warn", "Your previous sign-in expired or came from an older version - please connect again.",
+                         C["amber"])
+        self.connect_btn = Button(self.btns, "Connect with Twitch", self.connect, style="accent", icon="twitch_btn")
+        self.connect_btn.pack(side="left")
+        tk.Label(self.btns, text="You can disconnect any time.", font=F["small"], bg=C["bg"], fg=C["dim"]).pack(side="left", padx=px(14))
+
+    def _draw_waiting(self, cv, w):
+        tx = px(68)
+        cv.create_text(tx, px(32), text="Approve on Twitch", anchor="w", fill=C["text"], font=F["h2"])
+        cv.create_text(tx, px(56), text="Twitch opened in your browser with the code already filled in.",
+                       anchor="w", fill=C["muted"], font=F["body"])
+        for i, (y, text) in enumerate(((px(92), "Check that this code matches the one on Twitch"),
+                                       (px(176), "Click Activate, then Authorize - this window updates by itself"))):
+            cv.create_oval(tx, y - px(10), tx + px(20), y + px(10), fill="#2c2440", outline="")
+            cv.create_text(tx + px(10), y, text=str(i + 1), fill=C["accent_hi"], font=F["tiny"])
+            cv.create_text(tx + px(30), y, text=text, anchor="w", fill=C["text"], font=F["bodyb"])
+        code = self.device.get("user_code", "")
+        shown = "  ".join(code[i:i + 4] for i in range(0, len(code), 4)) if len(code) > 4 else code
+        round_rect(cv, tx + px(28), px(108), tx + px(28) + F["code"].measure(shown) + px(32), px(156), px(12),
+                   fill="#1a1524", outline="#3b2f55")
+        cv.create_text(tx + px(44), px(132), text=shown, anchor="w", fill=C["accent_hi"], font=F["code"])
+        # live status on the right
+        rx = w - px(250)
+        r, cy = px(7), px(34)
+        cv.create_arc(rx - r, cy - r, rx + r, cy + r, start=self.spin, extent=270, style="arc",
+                      outline=C["accent_hi"], width=max(1, px(2)), tags="spin")
+        cv.create_text(rx + px(16), cy, text="Waiting for your approval…", anchor="w", fill=C["muted"], font=F["small"])
+        clock = ICON("clock")
+        if clock:
+            cv.create_image(rx, px(58), image=clock)
+        cv.create_text(rx + px(16), px(58), text=self._countdown(), anchor="w", fill=C["dim"], font=F["small"], tags="count")
+        Button(self.btns, "Open Twitch again", self.open_activation, style="accent", icon="external").pack(side="left")
+        Button(self.btns, "Copy code", self.copy_code, icon="copy").pack(side="left", padx=px(8))
+        Button(self.btns, "Cancel", self.cancel_connect, style="ghost").pack(side="left")
+
+    def _draw_error(self, cv, w):
+        tx = px(68)
+        title, sub = self.ERRORS.get(self.error, self.ERRORS["twitch"])
+        cv.create_text(tx, px(32), text=title, anchor="w", fill=C["text"], font=F["h2"])
+        cv.create_text(tx, px(56), text=sub, anchor="w", fill=C["muted"], font=F["body"])
+        self._bullet(cv, tx, px(96), "shield", "Nothing was saved. Your Twitch account wasn't changed.")
+        self.connect_btn = Button(self.btns, "Try again", self.connect, style="accent", icon="twitch_btn")
+        self.connect_btn.pack(side="left")
+        Button(self.btns, "Back", self.back, style="ghost").pack(side="left", padx=px(8))
+
+    def _draw_connected(self, cv, w):
+        tw_ = self.app.twitch
+        tx = px(68)
+        cv.create_text(tx, px(32), text=f"Connected as {tw_.login or 'your channel'}", anchor="w", fill=C["text"], font=F["h2"])
+        cv.create_text(tx, px(56), text="Your category follows the game you're playing while game detection is on.",
+                       anchor="w", fill=C["muted"], font=F["body"])
+        ok = ICON("ok")
+        pw = F["smallb"].measure("Signed in") + px(48)
+        bx = w - px(22) - pw
+        round_rect(cv, bx, px(18), bx + pw, px(46), px(14), fill="#12261d", outline="")
+        if ok:
+            cv.create_image(bx + px(18), px(32), image=ok)
+        cv.create_text(bx + px(34), px(32), text="Signed in", anchor="w", fill=C["green"], font=F["smallb"])
+        cols = [("CURRENT CATEGORY", self.app.category_status.get("name") or "Checking…"),
+                ("PERMISSION", "Manage broadcast"),
+                ("LAST CHECKED WITH TWITCH", ago(tw_.validated_at) or "Not yet")]
+        cw = (w - tx - px(24)) / 3
+        for i, (label, value) in enumerate(cols):
+            x = tx + i * cw
+            cv.create_text(x, px(104), text=label, anchor="w", fill=C["dim"], font=F["tiny"])
+            cv.create_text(x, px(128), text=fit_text(value, F["h3"], cw - px(16)), anchor="w", fill=C["text"], font=F["h3"])
+        self._bullet(cv, tx, px(176), "lock", "Stored encrypted on this PC. Disconnecting also cancels the sign-in on Twitch's side.")
+        Button(self.btns, "Disconnect", self.disconnect, style="danger", icon="logout").pack(side="left")
+        Button(self.btns, "Open my channel", lambda: webbrowser.open(f"https://twitch.tv/{tw_.login}")).pack(side="left", padx=px(8))
+
+    def _countdown(self):
+        left = int((self.device or {}).get("expires_at", 0) - time.time())
+        if left <= 0:
+            return "Code expired"
+        return f"Code expires in {left // 60}:{left % 60:02d}"
+
+    def _tick(self):
+        if not self.device:
+            return
+        self.spin = (self.spin - 12) % 360
+        cv = self.card
+        for it in cv.find_withtag("spin"):
+            cv.itemconfigure(it, start=self.spin)
+        for it in cv.find_withtag("count"):
+            cv.itemconfigure(it, text=self._countdown())
+        self.after(40, self._tick)
+
+    # -- actions
+    def connect(self):
+        self.error = None
+        btn = getattr(self, "connect_btn", None)
+        if btn and btn.winfo_exists():
+            btn.set_loading(True)
+            btn.set_text("Opening Twitch…")
+
+        def work():
+            self.app.post("device", self.app.twitch.start_device_flow())
+        threading.Thread(target=work, daemon=True).start()
+
+    def device_started(self, result):
+        d, err = result
+        if not d:
+            self.error = err
+            self.draw()
+            return
+        self.device = d
+        self.cancel = threading.Event()
+        self.open_activation()
+        self.draw()
+        self._tick()
+        cancel = self.cancel
+
+        def work():
+            res = self.app.twitch.poll_device_flow(d, cancel)
+            if not cancel.is_set():
+                self.app.post("device_done", res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def device_finished(self, result):
+        ok, reason = result
+        self.device = None
+        self.error = None if ok else reason
+        self.draw()
+        if ok:
+            self.app.on_twitch_connected()
+
+    def open_activation(self):
+        if self.device:
+            webbrowser.open(self.device.get("verification_uri") or "https://www.twitch.tv/activate")
+
+    def copy_code(self):
+        if self.device:
+            self.clipboard_clear()
+            self.clipboard_append(self.device.get("user_code", ""))
+            self.app.toast.show("Code copied", "ok", ms=1800)
+
+    def cancel_connect(self):
+        if self.cancel:
+            self.cancel.set()
+        self.device = None
+        self.draw()
+
+    def back(self):
+        self.error = None
+        self.draw()
+
+    def disconnect(self):
+        self.app.twitch.disconnect()
+        self.app.category_status = {}
+        self.draw()
+        self.app.refresh_all()
+        self.app.toast.show("Twitch disconnected - your sign-in was cancelled", "info")
+
+
+# ---------------------------------------------------------------- dialogs
+class Dialog(tk.Toplevel):
+    def __init__(self, app, title, width=520, height=360):
+        super().__init__(app.root, bg=C["bg"])
+        self.app = app
+        self.withdraw()
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(app.root)
+        ico = resource_path("icon.ico")
+        if ico and IS_WIN:
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+        w, h = px(width), px(height)
+        r = app.root
+        x = r.winfo_rootx() + (r.winfo_width() - w) // 2
+        y = r.winfo_rooty() + (r.winfo_height() - h) // 3
+        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+        self.body = tk.Frame(self, bg=C["bg"])
+        self.body.pack(fill="both", expand=True, padx=px(28), pady=px(24))
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def open(self):
+        dark_title_bar(self)
+        try:
+            self.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+        self.deiconify()
+        self.after(60, self._grab)
+        Anim(self).run("fade", 160, lambda t: self.attributes("-alpha", t))
+
+    def _grab(self):
+        try:
+            self.grab_set()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def field(self, parent, label):
+        tk.Label(parent, text=label, font=F["smallb"], bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(px(10), px(6)))
+        wrap = tk.Frame(parent, bg=C["input"], highlightthickness=1, highlightbackground=C["line"], highlightcolor="#5b5b64")
+        wrap.pack(fill="x")
+        e = tk.Entry(wrap, bd=0, relief="flat", bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                     font=F["body"], highlightthickness=0)
+        e.pack(fill="x", padx=px(12), pady=px(9))
+        return e
+
+
+class AddGameDialog(Dialog):
+    def __init__(self, app):
+        super().__init__(app, "Add a game", 540, 372)
+        b = self.body
+        tk.Label(b, text="Add a game", font=F["big"], bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(b, text="For games the scan didn't find. Pick the folder the game is installed in - "
+                         "anything launched from inside it counts as this game.",
+                 font=F["small"], bg=C["bg"], fg=C["dim"], justify="left", wraplength=px(480)).pack(anchor="w", pady=(px(4), 0))
+        tk.Label(b, text="Game folder", font=F["smallb"], bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(px(14), px(6)))
+        row = tk.Frame(b, bg=C["bg"])
+        row.pack(fill="x")
+        self.folder = tk.StringVar()
+        lab_wrap = tk.Frame(row, bg=C["input"], highlightthickness=1, highlightbackground=C["line"])
+        lab_wrap.pack(side="left", fill="x", expand=True)
+        self.folder_label = tk.Label(lab_wrap, text="No folder selected", font=F["body"], bg=C["input"], fg=C["dim"], anchor="w")
+        self.folder_label.pack(fill="x", padx=px(12), pady=px(9))
+        Button(row, "Browse", self.browse, icon="folder").pack(side="left", padx=(px(8), 0))
+        self.name = self.field(b, "Game name (as it appears on Twitch)")
+        self.error = tk.Label(b, text="", font=F["small"], bg=C["bg"], fg=C["red"])
+        self.error.pack(anchor="w", pady=(px(8), 0))
+        btns = tk.Frame(b, bg=C["bg"])
+        btns.pack(side="bottom", fill="x")
+        Button(btns, "Add game", self.submit, style="primary", icon=None).pack(side="right")
+        Button(btns, "Cancel", self.destroy, style="ghost").pack(side="right", padx=(0, px(8)))
+        self.name.bind("<Return>", lambda e: self.submit())
+        self.open()
+
+    def browse(self):
+        d = filedialog.askdirectory(parent=self, title="Choose the game's install folder")
+        if d:
+            d = os.path.normpath(d)
+            self.folder.set(d)
+            self.folder_label.configure(text=fit_text(d, F["body"], px(330)), fg=C["text"])
+            if not self.name.get().strip():
+                self.name.insert(0, os.path.basename(d))
+            self.error.configure(text="")
+
+    def submit(self):
+        name, folder = clean_name(self.name.get()), self.folder.get()
+        if not folder or not os.path.isdir(folder):
+            self.error.configure(text="Please choose the folder the game is installed in.")
+            return
+        if not is_specific_dir(folder):
+            self.error.configure(text="That folder is too general (it holds many programs). Pick the game's own folder.")
+            return
+        if not name:
+            self.error.configure(text="Please type the game's name.")
+            return
+        self.app.add_manual_game(name, folder)
+        self.destroy()
+
+
+class UpdateDialog(Dialog):
+    def __init__(self, app, info):
+        super().__init__(app, "Update available", 560, 470)
+        self.info = info
+        b = self.body
+        top = tk.Frame(b, bg=C["bg"])
+        top.pack(fill="x")
+        img = ICON("update")
+        if img:
+            tk.Label(top, image=img, bg=C["bg"]).pack(side="left", padx=(0, px(10)))
+        tk.Label(top, text=f"Version {info['version']} is ready", font=F["big"], bg=C["bg"], fg=C["text"]).pack(side="left")
+        tk.Label(b, text=f"You have {APP_VERSION}. Your games, settings and Twitch sign-in are kept.",
+                 font=F["small"], bg=C["bg"], fg=C["dim"]).pack(anchor="w", pady=(px(6), px(12)))
+        wrap = tk.Frame(b, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
+        wrap.pack(fill="both", expand=True)
+        txt = tk.Text(wrap, bg=C["card"], fg=C["muted"], font=F["small"], bd=0, relief="flat", wrap="word",
+                      padx=px(14), pady=px(12), height=8, highlightthickness=0)
+        txt.insert("1.0", info.get("notes") or "No release notes.")
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True)
+        self.status = tk.Label(b, text="", font=F["small"], bg=C["bg"], fg=C["muted"])
+        self.status.pack(anchor="w", pady=(px(10), px(6)))
+        btns = tk.Frame(b, bg=C["bg"])
+        btns.pack(fill="x")
+        self.install = Button(btns, "Install update", self.do_install, style="primary", icon="download")
+        self.install.pack(side="right")
+        Button(btns, "Later", self.destroy, style="ghost").pack(side="right", padx=(0, px(8)))
+        if info.get("page"):
+            Button(btns, "Release page", lambda: webbrowser.open(info["page"]), style="ghost").pack(side="left")
+        if not info.get("url"):
+            self.install.set_enabled(False)
+            self.status.configure(text="No installer attached to this release - use the release page.")
+        self.open()
+
+    def do_install(self):
+        self.install.set_loading(True)
+        self.install.set_text("Downloading…")
+
+        def progress(f):
+            self.app.post("call", lambda: self.status.configure(text=f"Downloading… {int(f * 100)}%"))
+
+        def work():
+            try:
+                path = download_update(self.info["url"], progress)
+                import subprocess
+                subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                self.app.post("call", lambda: (self.status.configure(text="Installing - the app will restart."),
+                                               self.app.root.after(1500, self.app.quit)))
+            except Exception:
+                def fail():
+                    self.install.set_loading(False)
+                    self.install.set_text("Try again")
+                    self.status.configure(text="Download failed. Check your internet and try again.", fg=C["red"])
+                self.app.post("call", fail)
+        threading.Thread(target=work, daemon=True).start()
+
+
+# ---------------------------------------------------------------- app
+DEFAULT_SETTINGS = {"detection": True, "back_to_chatting": True, "notifications": True, "tray_hint_shown": False,
+                    "setup_done": False, "view": "list"}
+
+
+class App:
+    def __init__(self, root, instance_sock):
+        self.root = root
+        self.q = queue.Queue()
+        self.visible = True
+        self.closing = False
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.settings.update(read_json(SETTINGS_FILE, {}) or {})
+        self.excluded = set((read_json(EXCLUDED_FILE, {}) or {}).get("excluded", []))
+        loaded = load_games()
+        self.first_run = loaded is None
+        self.games = [g for g in (loaded or []) if name_key(g.name) not in self.excluded_keys()]
+        self.twitch = Twitch()
+        self.monitor = Monitor(self.post)
+        self.worker = CategoryWorker(self.twitch, self.post)
+        self.running_names = set()
+        self.category_status = {}
+        self.update_info = None
+        self.scanning = False
+
+        root.title(APP_NAME)
+        root.configure(bg=C["bg"])
+        ico = resource_path("icon.ico")
+        try:
+            if ico:
+                root.iconbitmap(default=ico)
+            elif getattr(sys, "frozen", False):
+                root.iconbitmap(default=sys.executable)
+        except Exception:
+            pass
+        w, h = px(1120), px(740)
+        root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
+        root.minsize(px(940), px(620))
+
+        self.art = ArtStore(self.twitch, self.post, px(30), px(LibraryPage.CARD_W), px(LibraryPage.CARD_H))
+        self._art_job = None
+        self.sidebar = Sidebar(root, self)
+        self.sidebar.pack(side="left", fill="y")
+        self.main = tk.Frame(root, bg=C["bg"])
+        self.main.pack(side="left", fill="both", expand=True)
+        self.pages = {"library": LibraryPage(self.main, self), "hidden": HiddenPage(self.main, self),
+                      "twitch": TwitchPage(self.main, self)}
+        self.page = None
+        self.page_anim = Anim(root)
+        self.toast = Toast(root)
+        self.show_page("library", animate=False)
+        self.pages["library"].apply_filter(animate=True)
+
+        self.tray = Tray(APP_NAME, lambda ev: self.post("tray", ev), self.tray_menu)
+        self.tray_ok = self.tray.start()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Unmap>", lambda e: self._vis(e, False))
+        root.bind("<Map>", lambda e: self._vis(e, True))
+
+        if instance_sock:
+            threading.Thread(target=self._listen, args=(instance_sock,), daemon=True).start()
+
+        self.monitor.set_games(self.games, self.excluded_keys())
+        if self.settings["detection"]:
+            self.monitor.start()
+        self.root.after(200, self._pump)
+        self.root.after(600, self._startup_tasks)
+
+    # -- plumbing
+    def post(self, kind, payload=None):
+        self.q.put((kind, payload))
+
+    def _pump(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                try:
+                    self.handle(kind, payload)
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        if not self.closing:
+            self.root.after(150 if self.visible else 500, self._pump)
+
+    def _vis(self, e, on):
+        if e.widget is self.root:
+            self.visible = on
+
+    def _listen(self, sock):
+        while True:
+            try:
+                c, _ = sock.accept()
+                with c:
+                    c.settimeout(2)
+                    if c.recv(16).startswith(b"show"):
+                        self.post("show")
+            except Exception:
+                time.sleep(1)
+
+    def _startup_tasks(self):
+        dark_title_bar(self.root)
+        self.pages["library"].list.redraw(animate=True)
+        if self.first_run:
+            self.scan()
+        if self.twitch.connected:
+            self.refresh_current_category()
+        threading.Thread(target=lambda: self.post("update", check_for_update()), daemon=True).start()
+        self._token_upkeep()
+        self._tick_ui()
+
+    def _token_upkeep(self):
+        if self.twitch.connected:
+            threading.Thread(target=self.twitch.validate, daemon=True).start()
+        self.root.after(30 * 60 * 1000, self._token_upkeep)
+
+    def _tick_ui(self):
+        # keeps "Updated 3 min ago" fresh
+        if self.visible and self.page == "library":
+            self.pages["library"].draw_card()
+        self.root.after(30000, self._tick_ui)
+
+    # -- events from threads
+    def handle(self, kind, p):
+        lib = self.pages["library"]
+        if kind == "game":
+            game, prev = p
+            if game:
+                lib.flash_card()
+                self.toast.show(f"{game} detected", "game")
+                if not self.visible and self.settings["notifications"] and self.tray_ok:
+                    extra = " - updating your Twitch category" if self.twitch.connected else ""
+                    self.tray.notify(f"{game} detected", f"Now playing {game}{extra}.")
+                if self.twitch.connected:
+                    self.worker.request(game)
+            else:
+                if prev:
+                    self.toast.show(f"{prev} closed", "info")
+                if self.twitch.connected and self.settings["back_to_chatting"]:
+                    self.worker.request(None)
+            if self.tray_ok:
+                self.tray.set_tooltip(f"{APP_NAME} - " + (f"Playing {game}" if game else "No game running"))
+            lib.draw_card()
+            self.sidebar._draw_bottom()
+        elif kind == "running":
+            self.running_names = set(p)
+            if self.page == "library":
+                lib.list.redraw()
+        elif kind == "category_busy":
+            self.category_status = dict(self.category_status, busy=True, error=None)
+            lib.draw_card()
+        elif kind == "category":
+            ok, info, game = p
+            if ok:
+                self.category_status = {"name": info, "at": time.time()}
+            else:
+                self.category_status = dict(self.category_status, busy=False, error=info)
+                if not self.twitch.connected:
+                    self.toast.show("Twitch sign-in expired - please reconnect", "warn")
+            lib.draw_card()
+            if self.page == "twitch":
+                self.pages["twitch"].draw()
+        elif kind == "current_category":
+            if p:
+                self.category_status = dict(self.category_status, name=p)
+            lib.draw_card()
+            if self.page == "twitch":
+                self.pages["twitch"].draw()
+        elif kind == "scan_progress":
+            lib.update_subtitle(f"Looking for {p} games…")
+        elif kind == "scan_done":
+            self.finish_scan(p)
+        elif kind == "device":
+            self.pages["twitch"].device_started(p)
+        elif kind == "device_done":
+            self.pages["twitch"].device_finished(p)
+            if not p[0]:
+                self.sidebar._draw_nav()
+        elif kind == "update":
+            if p and p.get("available"):
+                self.update_info = p
+                self.sidebar._draw_bottom()
+        elif kind == "update_manual":
+            if not p or p.get("error"):
+                self.toast.show("Couldn't check for updates", "error")
+            elif p.get("available"):
+                self.update_info = p
+                self.sidebar._draw_bottom()
+                UpdateDialog(self, p)
+            else:
+                self.toast.show(f"You're up to date ({APP_VERSION})", "ok")
+        elif kind == "art":
+            self.art.loaded(*p)
+            if not self._art_job:  # batch redraws while many images arrive
+                self._art_job = self.root.after(250, self._art_redraw)
+        elif kind == "show":
+            self.show_window()
+        elif kind == "tray":
+            if p == "open":
+                self.show_window()
+            elif p == "toggle":
+                self.set_detection(not self.settings["detection"])
+            elif p == "quit":
+                self.quit()
+        elif kind == "call":
+            p()
+
+    # -- navigation
+    def show_page(self, key, animate=True):
+        if key == self.page:
+            return
+        for k, pg in self.pages.items():
+            if k != key:
+                pg.place_forget()
+        pg = self.pages[key]
+        self.page = key
+        self.sidebar.set_active(key)
+        pg.on_show()
+        if animate:
+            def step(t):
+                pg.place(x=px(26) * (1 - t), y=0, relwidth=1, relheight=1)
+            self.page_anim.run("page", 220, step)
+        else:
+            pg.place(x=0, y=0, relwidth=1, relheight=1)
+
+    def nav_badge(self, key):
+        if key == "library" and self.games:
+            return str(len(self.games))
+        if key == "hidden" and self.excluded:
+            return str(len(self.excluded))
+        if key == "twitch" and not self.twitch.connected:
+            return "!"
+        return None
+
+    def refresh_all(self):
+        self.sidebar.draw()
+        lib = self.pages["library"]
+        lib.draw_card()
+        lib.draw_chips()
+
+    # -- library actions
+    def excluded_keys(self):
+        return {name_key(n) for n in self.excluded}
+
+    def excluded_names(self):
+        return list(self.excluded)
+
+    def save_excluded(self):
+        write_json(EXCLUDED_FILE, {"excluded": sorted(self.excluded)})
+
+    def scan(self):
+        if self.scanning:
+            return
+        self.scanning = True
+        btn = self.pages["library"].scan_btn
+        btn.set_loading(True)
+        btn.set_text("Scanning…")
+        self.pages["library"].draw_card()
+        ex = self.excluded_keys()
+
+        def work():
+            games = Scanner().scan(ex, progress=lambda label: self.post("scan_progress", label))
+            self.post("scan_done", games)
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_scan(self, found):
+        self.scanning = False
+        before = {name_key(g.name) for g in self.games}
+        keys = {name_key(g.name) for g in found}
+        for g in self.games:  # keep games you added yourself
+            if g.manual and name_key(g.name) not in keys:
+                found.append(g)
+        found.sort(key=lambda g: g.name.lower())
+        self.games = found
+        save_games(self.games)
+        self.monitor.set_games(self.games, self.excluded_keys())
+        lib = self.pages["library"]
+        lib.scan_btn.set_loading(False)
+        lib.scan_btn.set_text("Scan for games")
+        lib.apply_filter()
+        lib.draw_chips()
+        self.sidebar.draw()
+        new = len(keys - before)
+        if self.check_setup_done():
+            pass
+        elif not self.games:
+            self.toast.show("No games found - add one manually", "warn")
+        elif new and before:
+            self.toast.show(f"Found {new} new game{'s' if new != 1 else ''}", "ok")
+        else:
+            self.toast.show(f"{len(self.games)} games ready", "ok")
+        if self.settings["detection"] and not self.monitor.active:
+            self.monitor.start()
+
+    def add_game_dialog(self):
+        AddGameDialog(self)
+
+    def add_manual_game(self, name, folder):
+        k = name_key(name)
+        existing = next((g for g in self.games if name_key(g.name) == k), None)
+        if existing:
+            existing.add("Other", folder)
+            existing.manual = True
+        else:
+            self.games.append(Game(name, ["Other"], [folder], manual=True))
+            self.games.sort(key=lambda g: g.name.lower())
+        self.excluded = {n for n in self.excluded if name_key(n) != k}
+        self.save_excluded()
+        save_games(self.games)
+        self.monitor.set_games(self.games, self.excluded_keys())
+        lib = self.pages["library"]
+        lib.apply_filter()
+        lib.draw_chips()
+        self.sidebar.draw()
+        self.toast.show(f"Added {name}", "ok")
+        if self.settings["detection"] and not self.monitor.active:
+            self.monitor.start()
+
+    def hide_game(self, game):
+        idx = self.games.index(game) if game in self.games else len(self.games)
+        self.excluded.add(game.name)
+        self.games = [g for g in self.games if g is not game]
+        self.save_excluded()
+        save_games(self.games)
+        self.monitor.set_games(self.games, self.excluded_keys())
+        lib = self.pages["library"]
+        lib.apply_filter(animate=False)
+        lib.draw_chips()
+        self.sidebar.draw()
+
+        def undo():
+            self.excluded.discard(game.name)
+            self.games.insert(min(idx, len(self.games)), game)
+            self.save_excluded()
+            save_games(self.games)
+            self.monitor.set_games(self.games, self.excluded_keys())
+            lib.apply_filter(animate=False)
+            lib.draw_chips()
+            self.sidebar.draw()
+        self.toast.show(f"{game.name} hidden", "info", action=("Undo", undo), ms=5000)
+
+    def restore_game(self, name):
+        self.excluded.discard(name)
+        self.save_excluded()
+        self.monitor.set_games(self.games, self.excluded_keys())
+        self.sidebar.draw()
+        self.toast.show(f"{name} restored - scan again to see it", "ok", action=("Scan now", lambda: (self.show_page("library"), self.scan())))
+
+    # -- settings
+    def set_setting(self, key, value):
+        self.settings[key] = value
+        write_json(SETTINGS_FILE, self.settings)
+
+    def set_detection(self, on, quiet=False):
+        self.set_setting("detection", on)
+        self.sidebar.animate_toggle(on)
+        if on:
+            self.monitor.set_games(self.games, self.excluded_keys())
+            self.monitor.start()
+            if not quiet and not self.check_setup_done():
+                self.toast.show("Game detection is on", "ok", ms=2200)
+        else:
+            self.monitor.stop()
+            self.running_names = set()
+            self.pages["library"].list.redraw()
+            if not quiet:
+                self.toast.show("Game detection is off", "info", ms=2200)
+        self.pages["library"].draw_card()
+        self.root.after(220, self.sidebar._draw_bottom)
+
+    # -- twitch
+    def refresh_current_category(self):
+        def work():
+            self.post("current_category", self.twitch.current_category())
+        threading.Thread(target=work, daemon=True).start()
+
+    def _art_redraw(self):
+        self._art_job = None
+        lib = self.pages["library"]
+        if self.page == "library" and self.visible:
+            for i in list(lib.list.drawn):
+                lib.list.redraw_row(i)
+            lib.draw_card()
+
+    def setup_complete(self):
+        return bool(self.twitch.connected and self.games and self.settings["detection"])
+
+    def start_connect(self):
+        """One click from anywhere: open the Twitch tab and start the sign-in."""
+        self.show_page("twitch")
+        tp = self.pages["twitch"]
+        if not tp.device:
+            tp.connect()
+
+    def on_twitch_connected(self):
+        """Signed in: bring the app back to the front and switch everything on."""
+        self.show_window()
+        self.art.forget_misses()
+        self.refresh_all()
+        self.refresh_current_category()
+        if not self.settings["detection"]:
+            self.set_detection(True, quiet=True)
+        if not self.games and not self.scanning:
+            self.scan()
+        if self.monitor.current:
+            self.worker.request(self.monitor.current)
+        if not self.check_setup_done():
+            self.toast.show(f"Connected as {self.twitch.login}", "ok")
+
+    def check_setup_done(self):
+        lib = self.pages["library"]
+        lib.draw_card()
+        if self.setup_complete() and not self.settings.get("setup_done"):
+            self.set_setting("setup_done", True)
+            self.toast.show("You're all set - your category now follows your game", "ok", ms=5000)
+            lib.flash_card()
+            return True
+        return False
+
+    # -- updates
+    def on_update_click(self):
+        if self.update_info and self.update_info.get("available"):
+            UpdateDialog(self, self.update_info)
+            return
+        self.toast.show("Checking for updates…", "info", ms=1500)
+        threading.Thread(target=lambda: self.post("update_manual", check_for_update(force=True)), daemon=True).start()
+
+    # -- window / tray
+    def tray_menu(self):
+        on = self.settings["detection"]
+        return [("Open Twitch Game Changer", "open", False), ("Game detection", "toggle", on), None, ("Quit", "quit", False)]
+
+    def on_close(self):
+        if self.tray_ok:
+            self.root.withdraw()
+            self.visible = False
+            if not self.settings.get("tray_hint_shown"):
+                self.tray.notify(APP_NAME, "Still running in the tray. Right-click the icon to quit.")
+                self.set_setting("tray_hint_shown", True)
+        else:
+            self.root.iconify()
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        self.visible = True
+
+    def quit(self):
+        self.closing = True
+        self.monitor.stop()
+        if self.tray_ok:
+            self.tray.stop()
+        self.root.after(50, self.root.destroy)
+
+
 def main():
+    sock = single_instance()
+    if sock is None:
+        return  # already running - we asked it to show itself
+    enable_dpi_awareness()
     root = tk.Tk()
-    app = GUI(root)
-
-    # minimize on startup only if flagged
-    if STARTUP_MODE and hasattr(app, "minimize_to_tray"):
-        # The tray icon is already running, so just hide the window
-        root.after(800, app.minimize_to_tray)
-
+    root.withdraw()
+    global S, ICON
+    try:
+        S = max(1.0, root.winfo_fpixels("1i") / 96.0)
+    except Exception:
+        S = 1.0
+    ICON = Icons()
+    setup_fonts(root)
+    app = App(root, sock or None)
+    if STARTUP_MODE and app.tray_ok:
+        app.visible = False
+    else:
+        root.deiconify()
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()

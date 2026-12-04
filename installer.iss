@@ -1,157 +1,114 @@
-; --- Twitch Game Changer Installer Script with Auto-Update Support ---
-; This installer works seamlessly with the built-in auto-updater!
+; --- Twitch Game Changer installer (Inno Setup 6, free: https://jrsoftware.org/isinfo.php) ---
+;
+; Build the app first:   pyinstaller TwitchGameChanger.spec
+; Then compile this file in Inno Setup (or:  iscc installer.iss  /  iscc /DMyAppVersion=2.0.1 installer.iss)
+;
+; - Installs for the current user by default: no admin / UAC prompt, and silent
+;   auto-updates just work. People can still pick "all users" on the first page.
+; - Upgrading from 1.x keeps working: Setup reuses the previous install mode/folder.
+; - Only ever closes Twitch Game Changer itself - never other programs.
 
 #define MyAppName "Twitch Game Changer"
-#define MyAppVersion "1.0.3"
+#ifndef MyAppVersion
+  #define MyAppVersion "2.0.0"
+#endif
 #define MyAppPublisher "M84T1"
+#define MyAppURL "https://github.com/abdullah-alk/Twitch-Game-Changer"
 #define MyAppExeName "TwitchGameChanger.exe"
 
 [Setup]
+; Same AppId as 1.x so upgrades replace the old version instead of installing twice
 AppId={{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}/issues
+AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\TwitchGameChanger
 DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
 AllowNoIcons=yes
+; per-user install by default; "all users" still offered in a dialog
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
+UsePreviousPrivileges=yes
 OutputDir=Output
-OutputBaseFilename=TwitchGameChangerinstaller
+; keep "Installer" in the name - the app's auto-updater looks for it
+OutputBaseFilename=TwitchGameChangerInstaller
 SetupIconFile=icon.ico
-Compression=lzma2/max
-SolidCompression=yes
-WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
-PrivilegesRequired=admin
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+WizardSizePercent=110
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
 VersionInfoVersion={#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription={#MyAppName} Installer
+VersionInfoDescription={#MyAppName} Setup
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
-
-; Auto-update support flags - FIXED
-CloseApplications=force
-CloseApplicationsFilter=TwitchGameChanger.exe,pythonw.exe,python.exe
+; close the running app (via Windows Restart Manager) and start it again after updating
+CloseApplications=yes
+CloseApplicationsFilter={#MyAppExeName}
 RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "Additional icons:"
-Name: "startupicon"; Description: "Run at &startup"; GroupDescription: "Additional options:"
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
+Name: "startupicon"; Description: "Start automatically with &Windows (recommended)"; GroupDescription: "Startup:"
+
+[InstallDelete]
+; 1.x was a single exe; 2.x is a folder build - remove leftovers from older versions
+Type: files; Name: "{app}\TwitchGameChangerInstaller_Update.exe"
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-Source: "dist\TwitchGameChanger.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; 
+Source: "dist\TwitchGameChanger\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"
-Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\icon.ico"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
 Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--startup"; Tasks: startupicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Open {#MyAppName} now"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExeName} /F"; Flags: runhidden; RunOnceId: "StopApp"
 
 [Code]
-var
-  AppWasRunning: Boolean;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-  begin
-    // Create app data directory for settings
-    ForceDirectories(ExpandConstant('{userappdata}\TwitchGameChanger'));
-  end;
-end;
-
+// Make sure the app isn't running before files are replaced. Only our own exe is
+// touched; Restart Manager (CloseApplications above) normally handles this already.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  AttemptCount: Integer;
 begin
   Result := '';
-  AppWasRunning := False;
-  AttemptCount := 0;
-  
-  // Check if app is running and try to close it properly
-  while (AttemptCount < 5) do
-  begin
-    if FindWindowByClassName('TkTopLevel') <> 0 then
-    begin
-      AppWasRunning := True;
-      
-      // First attempt: Try graceful termination with taskkill /IM
-      if AttemptCount = 0 then
-      begin
-        Log('Attempt ' + IntToStr(AttemptCount + 1) + ': Trying graceful close with taskkill /IM');
-        Exec('taskkill', '/IM TwitchGameChanger.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Sleep(2000); // Wait 2 seconds for graceful close
-      end
-      // Second attempt: Force close with taskkill /F /IM
-      else if AttemptCount = 1 then
-      begin
-        Log('Attempt ' + IntToStr(AttemptCount + 1) + ': Trying force close with taskkill /F /IM');
-        Exec('taskkill', '/F /IM TwitchGameChanger.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Sleep(2000);
-      end
-      // Third attempt: Try pythonw.exe processes (if Python-based build)
-      else if AttemptCount = 2 then
-      begin
-        Log('Attempt ' + IntToStr(AttemptCount + 1) + ': Trying to close pythonw.exe processes');
-        Exec('taskkill', '/F /IM pythonw.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Sleep(1500);
-      end
-      // Fourth attempt: Try python.exe processes
-      else if AttemptCount = 3 then
-      begin
-        Log('Attempt ' + IntToStr(AttemptCount + 1) + ': Trying to close python.exe processes');
-        Exec('taskkill', '/F /IM python.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Sleep(1500);
-      end
-      // Final attempt: Give it one more try with full force
-      else
-      begin
-        Log('Attempt ' + IntToStr(AttemptCount + 1) + ': Final force close attempt');
-        Exec('taskkill', '/F /IM TwitchGameChanger.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Exec('taskkill', '/F /IM pythonw.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Exec('taskkill', '/F /IM python.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        Sleep(3000); // Wait longer on final attempt
-      end;
-      
-      AttemptCount := AttemptCount + 1;
-    end
-    else
-    begin
-      // App is not running anymore, exit the loop
-      Log('Application closed successfully after ' + IntToStr(AttemptCount) + ' attempts');
-      Break;
-    end;
-  end;
-  
-  // If still running after all attempts, warn the user
-  if FindWindowByClassName('TkTopLevel') <> 0 then
-  begin
-    Result := 'Unable to close Twitch Game Changer. Please close the application manually and click Retry.';
-    Log('ERROR: Could not close application after ' + IntToStr(AttemptCount) + ' attempts');
-  end
-  else
-  begin
-    Log('Application successfully closed, proceeding with installation');
-    // Extra safety wait
-    Sleep(1000);
-  end;
+  Exec(ExpandConstant('{cmd}'), '/C taskkill /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(800);
+  Exec(ExpandConstant('{cmd}'), '/C taskkill /IM {#MyAppExeName} /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-function InitializeSetup(): Boolean;
+// Ask before deleting the user's games, settings and Twitch sign-in.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
 begin
-  Result := True;
-  Log('Setup initialization started');
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{userappdata}\TwitchGameChanger');
+    // silent uninstalls always keep the data
+    if DirExists(DataDir) and (not UninstallSilent) then
+      if MsgBox('Also delete your game library, settings and Twitch sign-in?' + #13#10 + #13#10 +
+                'Choose No to keep them for a future reinstall.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DelTree(DataDir, True, True, True);
+  end;
 end;
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{userappdata}\TwitchGameChanger"

@@ -1,6 +1,5 @@
-requests
-psutil
-pystray
-cryptography
-Pillow
+# Twitch Game Changer 2.0 needs NO third-party packages at runtime -
+# everything uses the Python standard library (tkinter, urllib, ctypes, winreg).
+#
+# Build only:
 pyinstaller

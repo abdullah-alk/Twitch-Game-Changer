@@ -1,41 +1,69 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_dynamic_libs
-from PyInstaller.utils.hooks import collect_submodules
+# Build:  pyinstaller TwitchGameChanger.spec
+# Output: dist\TwitchGameChanger\TwitchGameChanger.exe  (+ its _internal folder)
+#
+# Folder build ("onedir") instead of one big exe: starts faster (nothing is unpacked
+# to %TEMP% on every launch) and antivirus tools flag it far less often.
+# The installer packs the whole folder, so users never see the difference.
+import re
 
-binaries = []
-hiddenimports = ['pystray', 'PIL.Image', 'PIL.ImageDraw']
-binaries += collect_dynamic_libs('psutil')
-hiddenimports += collect_submodules('psutil')
+# Version comes from the app itself - one place to change it.
+with open('TwitchGameChanger.py', encoding='utf-8') as f:
+    APP_VERSION = re.search(r'^APP_VERSION = "([^"]+)"', f.read(), re.M).group(1)
+v = tuple(int(x) for x in (APP_VERSION.split('.') + ['0', '0', '0'])[:4])
 
+import sys
+version_info = None  # Windows file details (Properties > Details); only buildable on Windows
+if sys.platform == 'win32':
+    from PyInstaller.utils.win32.versioninfo import (VSVersionInfo, FixedFileInfo, StringFileInfo,
+                                                      StringTable, StringStruct, VarFileInfo, VarStruct)
+    version_info = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=v, prodvers=v, mask=0x3f, flags=0x0, OS=0x40004,
+                          fileType=0x1, subtype=0x0, date=(0, 0)),
+        kids=[
+            StringFileInfo([StringTable('040904B0', [
+                StringStruct('CompanyName', 'M84T1'),
+                StringStruct('FileDescription', 'Twitch Game Changer'),
+                StringStruct('FileVersion', APP_VERSION),
+                StringStruct('InternalName', 'TwitchGameChanger'),
+                StringStruct('LegalCopyright', 'MIT License'),
+                StringStruct('OriginalFilename', 'TwitchGameChanger.exe'),
+                StringStruct('ProductName', 'Twitch Game Changer'),
+                StringStruct('ProductVersion', APP_VERSION)])]),
+            VarFileInfo([VarStruct('Translation', [1033, 1200])]),
+        ])
 
 a = Analysis(
     ['TwitchGameChanger.py'],
     pathex=[],
-    binaries=binaries,
+    binaries=[],
     datas=[('icon.ico', '.')],
-    hiddenimports=hiddenimports,
+    hiddenimports=['icons'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # trim modules the app never uses -> smaller download, faster start
+    excludes=['unittest', 'pydoc', 'doctest', 'test', 'lib2to3', 'sqlite3', 'asyncio',
+              'multiprocessing', 'xmlrpc', 'pdb', 'tkinter.tix', 'turtle', 'turtledemo',
+              'idlelib', 'distutils', 'setuptools', 'pkg_resources',
+              # optional imports in the code that the Windows build never needs
+              # (Pillow is only a dev fallback; GDI+ is used on Windows):
+              'PIL', 'cryptography', 'cffi', 'numpy'],
     noarchive=False,
-    optimize=0,
+    optimize=2,
 )
 pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='TwitchGameChanger',
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
-    upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    strip=False,
+    upx=False,            # UPX-packed exes trigger antivirus false alarms
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -43,4 +71,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['icon.ico'],
+    version=version_info,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name='TwitchGameChanger',
 )
