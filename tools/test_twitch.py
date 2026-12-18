@@ -3,6 +3,7 @@ os.environ["HOME"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import TwitchGameChanger as M
 calls = []
+GAMES, SEARCH = {}, {}   # extra fake helix/games and search results, by name/query
 state = {"token_valid": True, "refresh_ok": True, "client_id": M.Twitch.CLIENT_ID, "scopes": ["channel:manage:broadcast"], "device_reply": None}
 def fake_http(method, url, params=None, data=None, json_body=None, headers=None, timeout=10):
     calls.append((method, url.split("?")[0], params, data, json_body))
@@ -16,6 +17,12 @@ def fake_http(method, url, params=None, data=None, json_body=None, headers=None,
         return (200, {"access_token": "acc2", "refresh_token": "ref2", "expires_in": 14000}) if state["refresh_ok"] else (400, {"message": "Invalid refresh token"})
     if url.endswith("/oauth2/validate"):
         return (200, {"client_id": state["client_id"], "scopes": state["scopes"], "user_id": "42", "login": "streamer", "expires_in": 13000}) if state["token_valid"] else (401, None)
+    if state.get("offline") and "/helix/" in url:
+        return 0, None
+    if "/helix/games" in url and params.get("name") in GAMES:
+        return 200, {"data": GAMES[params["name"]]}
+    if "/helix/search/categories" in url and params.get("query") in SEARCH:
+        return 200, {"data": SEARCH[params["query"]]}
     if "/helix/games" in url:
         return 200, {"data": [{"id": "1", "name": "VALORANT"}]} if params["name"] == "VALORANT" else {"data": []}
     if "/helix/search/categories" in url:
@@ -66,6 +73,66 @@ ok, msg = t.apply("VALORANT"); assert not ok and not t.connected and t.lost_logi
 t3 = M.Twitch(); state["token_valid"] = True
 t3.access, t3.refresh_token, t3.validated_at = "x", "y", 0
 state["scopes"] = []; assert not t3.validate(force=True) and not t3.connected and t3.lost_login
+# ---- category matching: never a random category
+import json, time
+assert M.category_matches("Elden Ring Deluxe Edition", "ELDEN RING")
+assert M.category_matches("The Witcher 3: Wild Hunt - Game of the Year Edition", "The Witcher 3: Wild Hunt")
+assert not M.category_matches("Portal 2", "Portal") and not M.category_matches("Portal", "Portal 2")
+assert not M.category_matches("Hades", "Hades II") and not M.category_matches("Hades II", "Hades")
+assert not M.category_matches("Skyrim", "Skyrim Remastered")
+assert not M.category_matches("Counter-Strike", "Counter-Strike Sharpshooter")
+
+state.update(token_valid=True, refresh_ok=True, scopes=["channel:manage:broadcast"])
+def fresh():
+    x = M.Twitch(); x.access, x.refresh_token, x.user_id, x.validated_at = "acc2", "ref2", "42", time.time()
+    return x
+def lookups():
+    return sum(1 for c in calls if "/helix/games" in c[1] or "/helix/search" in c[1])
+
+if os.path.exists(M.CATEGORY_CACHE_FILE): os.remove(M.CATEGORY_CACHE_FILE)
+c = fresh()
+SEARCH["Portal 2"] = [{"id": "p1", "name": "Portal"}, {"id": "p3", "name": "Portal Stories: Mel"}]
+assert c.find_category("Portal 2") == M.GAMES_DEMOS               # sequel number differs -> not a match
+SEARCH["Hades"] = [{"id": "h2", "name": "Hades II"}]
+assert c.find_category("Hades") == M.GAMES_DEMOS
+GAMES["ELDEN RING"] = GAMES["Elden Ring"] = [{"id": "er", "name": "ELDEN RING", "box_art_url": "https://x/{width}x{height}"}]
+assert c.find_category("Elden Ring Deluxe Edition") == ("er", "ELDEN RING")   # edition suffix is safe
+SEARCH["Little Nightmares II Enhanced Edition"] = [{"id": "ln2", "name": "Little Nightmares II"}]
+assert c.find_category("Little Nightmares Enhanced Edition") == ("ln2", "Little Nightmares II")  # alias respected
+GAMES["Overwatch 2"] = [{"id": "ow2", "name": "Overwatch 2"}]
+assert c.find_category("Overwatch") == ("ow2", "Overwatch 2")
+assert c.box_art("Portal 2", 10, 10) is None                       # never a wrong game's cover
+
+# fallback is cached for 3 days, then looked up again
+n = lookups(); assert c.find_category("Portal 2") == M.GAMES_DEMOS and lookups() == n
+c.categories[M.name_key("Portal 2")]["at"] -= 4 * 24 * 3600
+SEARCH["Portal 2"].append({"id": "p2", "name": "Portal 2"})        # Twitch now lists it
+assert c.find_category("Portal 2") == ("p2", "Portal 2") and lookups() > n
+
+# network failures are never cached
+state["offline"] = True
+assert c.find_category("Brand New Game") is None
+assert M.name_key("Brand New Game") not in c.categories
+assert M.name_key("Brand New Game") not in json.load(open(M.CATEGORY_CACHE_FILE))
+assert c.apply("Brand New Game") == (False, "Can't reach Twitch")
+state["offline"] = False
+assert c.find_category("Brand New Game") == M.GAMES_DEMOS
+
+# old (2.0.0) cache files still load; entries that break the new rules are dropped
+json.dump({"portal2": ["p1", "Portal", ""],              # wrong game -> dropped, looked up again
+           "valorant": ["1", "VALORANT"],                  # still right -> kept as-is, no lookup
+           "myweirdindie": ["66082", "Games + Demos", ""],  # old fallback has no date -> looked up again
+           "junk": "nonsense"}, open(M.CATEGORY_CACHE_FILE, "w"))
+SEARCH["Portal 2"] = []
+c = fresh()
+assert set(c.categories) == {"portal2", "valorant", "myweirdindie"}
+n = lookups(); assert c.find_category("VALORANT") == ("1", "VALORANT") and lookups() == n
+assert c.find_category("Portal 2") == M.GAMES_DEMOS and lookups() > n
+n = lookups(); assert c.find_category("My Weird Indie") == M.GAMES_DEMOS and lookups() > n
+saved = json.load(open(M.CATEGORY_CACHE_FILE))
+assert saved["portal2"]["fallback"] and saved["valorant"]["name"] == "VALORANT" and "legacy" not in saved["valorant"]
+print("CATEGORY MATCHING TESTS PASSED")
+
 # http guard: tokens never go to other hosts, never over plain http
 import TwitchGameChanger as real
 print("ALL TWITCH TESTS PASSED")

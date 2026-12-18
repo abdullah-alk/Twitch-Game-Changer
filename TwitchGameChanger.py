@@ -407,6 +407,43 @@ CATEGORY_ALIASES = {
     "pubg": "PUBG: BATTLEGROUNDS",
 }
 
+# Extra words that only name an edition of the same game. Anything else (a sequel number,
+# a subtitle, "Remastered"...) means a different Twitch category.
+_EDITION_SUFFIX = re.compile(
+    r"^(?:the )?(?:(?:digital )?(?:definitive|deluxe|complete|enhanced|ultimate|gold|standard|premium|special|"
+    r"anniversary|collectors|legendary|launch|game of the year|goty|steam|windows|pc|java|bedrock) edition|"
+    r"goty|game of the year|directors cut)$")
+FALLBACK_TTL = 3 * 24 * 3600  # look "Games + Demos" games up again after 3 days
+
+
+def _words(name):
+    s = re.sub(r"['\u2019`]", "", clean_name(name).lower())
+    return re.sub(r"[^a-z0-9]+", " ", s).split()
+
+
+def category_matches(query, candidate):
+    """True if Twitch category `candidate` is clearly the game `query`: the same name, or the
+    same name plus/minus an edition suffix. "Portal 2" is not "Portal"; "Hades" is not "Hades II"."""
+    a, b = _words(query), _words(candidate)
+    if not a or not b:
+        return False
+    if name_key(query) == name_key(candidate):
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if long_[:len(short)] != short:
+        return False
+    return bool(_EDITION_SUFFIX.match(" ".join(long_[len(short):])))
+
+
+def strip_edition(name):
+    """'Elden Ring Deluxe Edition' -> 'Elden Ring' (unchanged if there's no edition suffix)."""
+    toks = clean_name(name).split()
+    for i in range(1, len(toks)):
+        base = " ".join(toks[:i]).rstrip(" :-\u2013\u2014,")
+        if base and _words(base) and category_matches(base, name) and name_key(base) != name_key(name):
+            return base
+    return clean_name(name)
+
 
 # ----------------------------------------------------------------------------
 # Game scanner
@@ -970,7 +1007,7 @@ class Twitch:
         self.validated_at = 0
         self.expires_at = 0
         self.lock = threading.RLock()
-        self.categories = read_json(CATEGORY_CACHE_FILE, {}) or {}
+        self.categories = self._load_categories()
         self.lost_login = False
         if c.get("access_token") and not self.access and not self.refresh_token:
             self.lost_login = True  # v1 token we couldn't read - ask to reconnect
@@ -1120,55 +1157,109 @@ class Twitch:
             return st, d
         return 0, None
 
-    def find_category(self, game):
-        key = name_key(game)
-        if key in self.categories:
-            return tuple(self.categories[key][:2])
-        query = CATEGORY_ALIASES.get(clean_name(game).lower(), clean_name(game))
-        st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"name": query})
-        result = None
-        art = ""
-        if st == 200 and d and d.get("data"):
-            g = d["data"][0]
-            result = (g["id"], g["name"])
-            art = g.get("box_art_url") or ""
-        elif st in (200, 400):
-            st, d = self._api("GET", "https://api.twitch.tv/helix/search/categories",
-                              params={"query": query, "first": 20})
-            if st != 200:
+    @staticmethod
+    def _load_categories():
+        """Cache: name_key -> {id, name, art, at, fallback}. 2.0.0 stored [id, name, art?] lists;
+        those are kept but re-checked against the matching rules the next time they're used."""
+        raw = read_json(CATEGORY_CACHE_FILE, {}) or {}
+        out = {}
+        if not isinstance(raw, dict):
+            return out
+        for k, v in raw.items():
+            try:
+                if isinstance(v, list) and len(v) >= 2:
+                    out[k] = {"id": str(v[0]), "name": str(v[1]), "art": v[2] if len(v) > 2 else None,
+                              "at": 0, "fallback": str(v[0]) == GAMES_DEMOS[0], "legacy": True}
+                elif isinstance(v, dict) and v.get("id") and v.get("name"):
+                    out[k] = v
+            except Exception:
+                pass
+        return out
+
+    def _save_categories(self):
+        write_json(CATEGORY_CACHE_FILE, self.categories)
+
+    @staticmethod
+    def _query(game):
+        return CATEGORY_ALIASES.get(clean_name(game).lower(), clean_name(game))
+
+    def _cached(self, game):
+        """The cached entry for `game` if it's still good, else None (and drops it)."""
+        with self.lock:
+            key = name_key(game)
+            e = self.categories.get(key)
+            if not e:
                 return None
-            items = (d or {}).get("data") or []
-            qk = name_key(query)
-            best = (next((i for i in items if name_key(i["name"]) == qk), None)
-                    or next((i for i in items if qk.startswith(name_key(i["name"])) and len(name_key(i["name"])) >= 4), None)
-                    or next((i for i in items if name_key(i["name"]).startswith(qk)), None)
-                    or (items[0] if items else None))
-            result = (best["id"], best["name"]) if best else GAMES_DEMOS
-            close = best and (name_key(best["name"]) == qk or name_key(best["name"]).startswith(qk)
-                              or (qk.startswith(name_key(best["name"])) and len(name_key(best["name"])) >= 4))
-            art = (best.get("box_art_url") or "") if close else ""  # never show a wrong game's cover
-        if result:
-            self.categories[key] = [result[0], result[1], art]
-            write_json(CATEGORY_CACHE_FILE, self.categories)
-        return result
+            if e.get("fallback"):
+                good = not e.get("legacy") and time.time() - float(e.get("at") or 0) < FALLBACK_TTL
+            else:
+                good = not e.get("legacy") or category_matches(self._query(game), e["name"])
+                if good and e.get("legacy"):
+                    e.pop("legacy", None)
+                    e["at"] = time.time()
+                    self._save_categories()
+            if not good:
+                del self.categories[key]
+                self._save_categories()
+                return None
+            return e
+
+    def _lookup(self, query):
+        """Ask Twitch. Returns (id, name, art, fallback) or None if Twitch couldn't be reached."""
+        names = [query]
+        base = strip_edition(query)
+        if name_key(base) != name_key(query):
+            names.append(base)
+        for q in names:
+            st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"name": q})
+            if st == 200:
+                for g in (d or {}).get("data") or []:
+                    if category_matches(query, g.get("name", "")):
+                        return g["id"], g["name"], g.get("box_art_url") or "", False
+            elif st != 400:
+                return None  # offline / Twitch error: don't remember anything
+        st, d = self._api("GET", "https://api.twitch.tv/helix/search/categories", params={"query": query, "first": 20})
+        if st != 200:
+            return None
+        items = [i for i in ((d or {}).get("data") or []) if i.get("id") and i.get("name")]
+        qk = name_key(query)
+        best = (next((i for i in items if name_key(i["name"]) == qk), None)
+                or next((i for i in items if category_matches(query, i["name"])), None))
+        if best:
+            return best["id"], best["name"], best.get("box_art_url") or "", False
+        return GAMES_DEMOS[0], GAMES_DEMOS[1], "", True
+
+    def find_category(self, game):
+        e = self._cached(game)
+        if e:
+            return e["id"], e["name"]
+        found = self._lookup(self._query(game))
+        if not found:
+            return None
+        cid, cname, art, fallback = found
+        with self.lock:
+            self.categories[name_key(game)] = {"id": cid, "name": cname, "art": art, "at": time.time(),
+                                               "fallback": fallback}
+            self._save_categories()
+        return cid, cname
 
     def box_art(self, game, w, h):
         """URL of the game's Twitch box art (portrait cover), or None."""
-        key = name_key(game)
-        cached = self.categories.get(key)
-        if not cached and self.connected:
+        e = self._cached(game)
+        if not e and self.connected:
             with self.lock:
                 if self.validate():
                     self.find_category(game)
-            cached = self.categories.get(key)
-        if not cached:
+            e = self._cached(game)
+        if not e or e.get("fallback"):
             return None
-        if len(cached) < 3 and self.connected and cached[0] not in (GAMES_DEMOS[0], JUST_CHATTING[0]):
-            st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"id": cached[0]})
+        if e.get("art") is None and self.connected:
+            st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"id": e["id"]})
             if st == 200 and d and d.get("data"):
-                cached = self.categories[key] = [cached[0], cached[1], d["data"][0].get("box_art_url") or ""]
-                write_json(CATEGORY_CACHE_FILE, self.categories)
-        url = cached[2] if len(cached) > 2 else ""
+                with self.lock:
+                    e["art"] = d["data"][0].get("box_art_url") or ""
+                    self._save_categories()
+        url = e.get("art") or ""
         return url.replace("{width}", str(w)).replace("{height}", str(h)) if url else None
 
     def apply(self, game):
