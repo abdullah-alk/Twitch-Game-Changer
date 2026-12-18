@@ -1608,6 +1608,135 @@ def find_main_exe(game):
     return best
 
 
+# ----------------------------------------------------------------------------
+# Launching a game: through its own launcher when there is one (so sign-in, DRM and
+# updates work), otherwise its exe. Only links and exes built from local launcher data.
+# ----------------------------------------------------------------------------
+LAUNCH_SCHEMES = ("steam://rungameid/", "com.epicgames.launcher://apps/", "uplay://launch/")
+RIOT_PRODUCTS = {"VALORANT": "valorant", "League of Legends": "league_of_legends", "Legends of Runeterra": "bacon"}
+BATTLENET_CODES = {"Overwatch 2": "Pro", "World of Warcraft": "WoW", "Diablo IV": "Fen", "Diablo III": "D3",
+                   "Hearthstone": "WTCG", "StarCraft II": "S2", "StarCraft": "S1", "Heroes of the Storm": "Hero",
+                   "Diablo II: Resurrected": "OSI", "Warcraft III: Reforged": "W3"}
+
+
+def _in_dirs(path, dirs):
+    n = npath(path)
+    return any(n == npath(d) or n.startswith(npath(d).rstrip("\\/") + os.sep) for d in dirs)
+
+
+def _epic_uri(game):
+    base = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Epic", "EpicGamesLauncher", "Data", "Manifests")
+    for fn in listdir(base):
+        if not fn.lower().endswith(".item"):
+            continue
+        d = read_json(os.path.join(base, fn), None)
+        loc = _strip(d.get("InstallLocation")) if isinstance(d, dict) else None
+        if not loc or not _in_dirs(loc, game.dirs) or not d.get("AppName"):
+            continue
+        q = lambda v: urllib.parse.quote(str(v), safe="")
+        if d.get("CatalogNamespace") and d.get("CatalogItemId"):
+            return (f"com.epicgames.launcher://apps/{q(d['CatalogNamespace'])}%3A{q(d['CatalogItemId'])}"
+                    f"%3A{q(d['AppName'])}?action=launch&silent=true")
+        return f"com.epicgames.launcher://apps/{q(d['AppName'])}?action=launch&silent=true"
+    return None
+
+
+def _riot_client():
+    data = read_json(os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Riot Games",
+                                  "RiotClientInstalls.json"), {}) or {}
+    for k in ("rc_default", "rc_live"):
+        p = data.get(k) if isinstance(data, dict) else None
+        if p and str(p).lower().endswith(".exe") and os.path.isfile(p):
+            return os.path.normpath(p)
+    return None
+
+
+def _battlenet_exe():
+    if not IS_WIN:
+        return None
+    for e in Scanner().uninstall():
+        if (e.get("DisplayName") or "").lower() == "battle.net" and _strip(e.get("InstallLocation")):
+            p = os.path.join(_strip(e["InstallLocation"]), "Battle.net.exe")
+            if os.path.isfile(p):
+                return p
+    p = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Battle.net", "Battle.net.exe")
+    return p if os.path.isfile(p) else None
+
+
+def _ubisoft_uri(game):
+    if not IS_WIN:
+        return None
+    base = r"SOFTWARE\Ubisoft\Launcher\Installs"
+    for sub in reg_subkeys(winreg.HKEY_LOCAL_MACHINE, base, winreg.KEY_WOW64_32KEY):
+        d = _strip(reg_value(winreg.HKEY_LOCAL_MACHINE, base + "\\" + sub, "InstallDir", winreg.KEY_WOW64_32KEY))
+        if sub.isdigit() and d and _in_dirs(d, game.dirs):
+            return f"uplay://launch/{sub}/0"
+    return None
+
+
+def launch_candidates(game):
+    """Ways to start `game`, best first: ("uri", link) or ("exe", path, arguments)."""
+    plats = game.platforms or []
+    if "Steam" in plats:
+        appid = steam_appid(game)
+        if appid and appid.isdigit():
+            yield "uri", f"steam://rungameid/{appid}"
+    if "Epic Games" in plats:
+        uri = _epic_uri(game)
+        if uri:
+            yield "uri", uri
+    if "Riot Games" in plats and game.name in RIOT_PRODUCTS:
+        client = _riot_client()
+        if client:
+            yield "exe", client, f"--launch-product={RIOT_PRODUCTS[game.name]} --launch-patchline=live"
+    if "Battle.net" in plats and game.name in BATTLENET_CODES:
+        bnet = _battlenet_exe()
+        if bnet:
+            yield "exe", bnet, f'--exec="launch {BATTLENET_CODES[game.name]}"'
+    if "Ubisoft" in plats:
+        uri = _ubisoft_uri(game)
+        if uri:
+            yield "uri", uri
+    if "Xbox" in plats:  # PC Game Pass titles start through their helper
+        for d in game.dirs:
+            helper = os.path.join(d, "gamelaunchhelper.exe")
+            if os.path.isfile(helper):
+                yield "exe", helper, ""
+    exe = find_main_exe(game)
+    if exe:
+        yield "exe", exe, ""
+
+
+def _start(target, args="", cwd=None):
+    os.startfile(target, "open", args or "", cwd)  # Windows only; also handles games that need admin
+
+
+def launch_game(game, opener=None):
+    """Start `game`. Returns True if something was started. Never runs anything but a known
+    launcher link, a launcher's exe, or an exe inside the game's own folders."""
+    opener = opener or (_start if IS_WIN else None)
+    if not opener:
+        return False
+    for c in launch_candidates(game):
+        try:
+            if c[0] == "uri":
+                if not c[1].startswith(LAUNCH_SCHEMES):
+                    continue
+                opener(c[1])
+                return True
+            path, args = c[1], c[2]
+            if not path.lower().endswith(".exe") or not os.path.isfile(path):
+                continue
+            launcher = path in (_riot_client(), _battlenet_exe())
+            if not launcher and not _in_dirs(path, game.dirs) and npath(path) not in {npath(e) for e in game.exes}:
+                continue
+            opener(path, args, os.path.dirname(path))
+            return True
+        except Exception:
+            continue  # this way didn't work: try the next one
+    return False
+
+
 if IS_WIN:
     class _GUID(ctypes.Structure):
         _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
@@ -2372,6 +2501,13 @@ def draw_pencil(cv, cx, cy, tags=(), color="#d4d4d8"):
     cv.create_line(cx - px(3), cy + px(3), cx + px(5), cy - px(5), fill=color, width=max(2, px(3)), tags=tags)
     cv.create_polygon(cx - px(6.5), cy + px(6.5), cx - px(5.5), cy + px(2.5), cx - px(2.5), cy + px(5.5),
                       fill=color, outline="", tags=tags)
+
+
+def draw_play(cv, cx, cy, size, tags=(), color="#d4d4d8"):
+    """A rounded "play" triangle, optically centred (nudged right like every media app does)."""
+    s = size
+    cv.create_polygon(cx - s * 0.38, cy - s * 0.5, cx + s * 0.62, cy, cx - s * 0.38, cy + s * 0.5,
+                      fill=color, outline=color, width=max(1, px(1.5)), joinstyle="round", tags=tags)
 
 
 def mask_corners(cv, x1, y1, x2, y2, r, bg, tags=()):
@@ -3272,6 +3408,10 @@ class LibraryPage(Page):
                 ex = bx - px(34)
                 cv.create_oval(ex - px(15), by - px(15), ex + px(15), by + px(15), fill="#0c0c0e", outline="#3a3a41", tags=tag)
                 draw_pencil(cv, ex, by, tag)
+                if g.name not in self.app.running_names:
+                    pcx, pcy, pr = x + cw / 2, top + ch / 2, px(25)
+                    cv.create_oval(pcx - pr, pcy - pr, pcx + pr, pcy + pr, fill="#ececee", outline="", tags=tag)
+                    draw_play(cv, pcx, pcy, px(16), tag, color="#0c0c0e")
             cv.create_text(x + px(2), top + ch + px(17), text=fit_text(g.name, F["bodyb"], cw - px(4)), anchor="w",
                            fill=C["text"], font=F["bodyb"], tags=tag)
             ix = x + px(2)
@@ -3541,7 +3681,7 @@ class LibraryPage(Page):
             cv.create_text(tx + ts / 2, ty + ts / 2, text=letter, fill=(C["green"] if playing else C["muted"]),
                            font=F["h3"], tags=tag)
         x = tx + ts + px(14)
-        right = (px(130) if playing else px(56)) + (px(36) if hover else 0)
+        right = (px(130) if playing else px(56)) + ((px(36) if playing else px(72)) if hover else 0)
         cv.create_text(x, y + h / 2 - px(9), text=fit_text(g.name, F["h3"], w - x - right), anchor="w",
                        fill=C["text"], font=F["h3"], tags=tag)
         # platform chips
@@ -3581,6 +3721,11 @@ class LibraryPage(Page):
             round_rect(cv, ex - px(16), y + h / 2 - px(16), ex + px(16), y + h / 2 + px(16), px(9),
                        fill="#26262b", outline="", tags=tag)
             draw_pencil(cv, ex, y + h / 2, tag)
+            if not playing:
+                lx = w - px(102)
+                round_rect(cv, lx - px(16), y + h / 2 - px(16), lx + px(16), y + h / 2 + px(16), px(9),
+                           fill="#ececee", outline="", tags=tag)
+                draw_play(cv, lx, y + h / 2, px(11), tag, color="#0c0c0e")
 
     def render_empty(self, cv, w, h):
         cy = max(px(120), h / 2 - px(40))
@@ -3607,12 +3752,16 @@ class LibraryPage(Page):
                 self.app.hide_game(g[c])
             elif ly <= px(44) and lx >= cw - px(74):
                 self.app.edit_profile(g[c])
+            elif math.hypot(lx - cw / 2, ly - px(self.CARD_H) / 2) <= px(28) and g[c].name not in self.app.running_names:
+                self.app.play_game(g[c])
             return
         w = self.list._last_w - px(12)
         if x >= w - px(48):
             self.app.hide_game(g)
         elif x >= w - px(84):
             self.app.edit_profile(g)
+        elif x >= w - px(120) and g.name not in self.app.running_names:
+            self.app.play_game(g)
 
     def on_show(self):
         self.draw_card()
@@ -4527,6 +4676,20 @@ class App:
             lib.draw_chips()
             self.sidebar.draw()
         self.toast.show(f"{game.name} hidden", "info", action=("Undo", undo), ms=5000)
+
+    def play_game(self, game):
+        """Start a game from the library (its launcher does the rest; detection picks it up)."""
+        if game.name in self.running_names:
+            self.toast.show(f"{game.name} is already running", "info")
+            return
+        self.toast.show(f"Starting {game.name}…", "game", ms=2600)
+
+        def work():
+            ok = launch_game(game)
+            if not ok:
+                self.post("call", lambda: self.toast.show(
+                    f"Couldn't start {game.name} - open it from its launcher", "error"))
+        threading.Thread(target=work, daemon=True).start()
 
     def edit_profile(self, game):
         GameProfileDialog(self, game)

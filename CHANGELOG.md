@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Nothing is restored when the game closes. Twitch's limits are checked in the dialog: a 140-character title, and up to 10 tags of 25 letters or numbers each.
   - Saved in `game_profiles.json`, so a rescan never loses them.
 - **"Only switch while I'm live"** setting, off by default. When it's on, nothing changes on Twitch until you're live, which is checked about once a minute. Going live with a game already running applies its category and profile within about a minute. The *Now playing* card says "Waiting for you to go live".
+- **Play button:** hover over a game in the list or grid and click play to start it. Games start through their own launcher, so sign-in, DRM and updates still work: Steam, Epic Games, the Riot Client, Battle.net, Ubisoft Connect and Xbox (PC Game Pass). Everything else starts from its own exe. Only launcher links and exes inside the game's folders are ever run.
 - **Hourly game scan:** newly installed games are found automatically. The scan runs once an hour, only when no game is running (otherwise it tries again 10 minutes later). It runs at Windows background priority, so it never competes with your game or OBS. It's the same scan as the **Scan for games** button (new games are added and uninstalled ones removed), just silent: you only get a toast when it finds something new.
 
 ### Changed
