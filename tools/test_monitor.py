@@ -10,6 +10,12 @@ FG = {"pid": None}  # focused window's pid
 M.list_pids = lambda: list(PROCS)
 M.process_exe = lambda pid: PROCS.get(pid)
 M.foreground_pid = lambda: FG["pid"]
+TITLES = {}         # pid -> visible window titles
+TITLE_CALLS = []
+def fake_titles(pids):
+    TITLE_CALLS.append(set(pids))
+    return {p: TITLES[p] for p in pids if p in TITLES}
+M.window_titles = fake_titles
 
 events = []
 mon = M.Monitor(lambda kind, p: events.append((kind, p)))
@@ -94,8 +100,48 @@ assert tick(3) == "Elden Ring"
 assert tick(6) is None
 assert events[-1] == ("game", (None, "Elden Ring"))
 
+# ---- Minecraft: Java Edition (javaw.exe / java.exe, recognised by its window title)
+events.clear(); FG["pid"] = OBS
+MC, LAUNCHER, SERVER, IDE, MC2 = 50, 51, 52, 53, 54
+PROCS.update({MC: "/Users/me/.minecraft/runtime/java-runtime-gamma/bin/javaw.exe",
+              LAUNCHER: "/Program Files/ATLauncher/jre/bin/javaw.exe",
+              SERVER: "/Program Files/Java/jdk-21/bin/java.exe",
+              IDE: "/Program Files/JetBrains/jbr/bin/java.exe"})
+TITLES.update({LAUNCHER: ["ATLauncher"], SERVER: ["Minecraft server"], IDE: ["IntelliJ IDEA - Minecraft Mod"]})
+assert tick() is None                           # no Minecraft window yet: java processes aren't a game
+assert TITLE_CALLS[-1] == {MC, LAUNCHER, SERVER, IDE}
+for _ in range(5):
+    assert tick() is None                       # rechecked every tick while unmatched
+TITLES[MC] = ["Minecraft* 1.20.1"]              # the game window appears long after the process started
+assert tick() == "Minecraft"
+assert TITLE_CALLS[-1] == {MC, LAUNCHER, SERVER, IDE}
+assert tick() == "Minecraft" and TITLE_CALLS[-1] == {LAUNCHER, SERVER, IDE}   # matched one isn't rechecked
+close(MC); tick(); tick(6)
+assert mon.current is None
+TITLES[LAUNCHER] = ["Minecraft Launcher"]
+assert tick() is None                           # launchers and servers never count
+# no Java processes left unmatched -> no window enumeration at all
+close(LAUNCHER); close(SERVER); close(IDE)
+n = len(TITLE_CALLS); tick(); tick()
+assert len(TITLE_CALLS) == n
+# reuse the library's Minecraft entry
+mon.set_games(games + [M.Game("Minecraft", ["Other"], ["/g/mc"])], set())
+PROCS[MC2] = "/java/bin/javaw.exe"; TITLES[MC2] = ["Minecraft 1.21.4 - Singleplayer"]
+assert tick() == "Minecraft"
+close(MC2); tick(); tick(6)
+# hidden Minecraft is never detected (and its windows aren't even looked at)
+mon.set_games(games, {M.name_key("Minecraft")})
+PROCS[MC2] = "/java/bin/javaw.exe"
+n = len(TITLE_CALLS)
+for _ in range(3):
+    assert tick() is None
+assert len(TITLE_CALLS) == n
+close(MC2)
+print("MINECRAFT TESTS PASSED")
+
 # real foreground_pid() exists and is safe to call on any OS
 import importlib
 R = importlib.reload(M)
 assert R.foreground_pid() is None or isinstance(R.foreground_pid(), int)
+assert R.window_titles({1, 2}) == {} or not R.IS_WIN
 print("ALL MONITOR TESTS PASSED")

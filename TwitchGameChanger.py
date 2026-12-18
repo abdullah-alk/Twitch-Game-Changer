@@ -824,6 +824,40 @@ if IS_WIN:
     _pu32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     _pu32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
+    _pu32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _pu32.IsWindowVisible.restype = wintypes.BOOL
+    _pu32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _pu32.GetWindowTextLengthW.restype = ctypes.c_int
+    _pu32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _pu32.GetWindowTextW.restype = ctypes.c_int
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _pu32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _pu32.EnumWindows.restype = wintypes.BOOL
+
+    def window_titles(pids):
+        """Titles of the visible top-level windows of `pids`: {pid: [title, ...]}."""
+        want, out = set(pids), {}
+
+        def cb(hwnd, _):
+            try:
+                if not _pu32.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                _pu32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value in want:
+                    n = _pu32.GetWindowTextLengthW(hwnd)
+                    if n > 0:
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        _pu32.GetWindowTextW(hwnd, buf, n + 1)
+                        if buf.value:
+                            out.setdefault(pid.value, []).append(buf.value)
+            except Exception:
+                pass
+            return True
+        if want:
+            _pu32.EnumWindows(_WNDENUMPROC(cb), 0)
+        return out
+
     def foreground_pid():
         """PID of the window you're using right now, or None."""
         hwnd = _pu32.GetForegroundWindow()
@@ -846,6 +880,9 @@ else:
     def foreground_pid():
         return None
 
+    def window_titles(pids):
+        return {}
+
 
 # ----------------------------------------------------------------------------
 # Game monitor
@@ -861,8 +898,15 @@ class Monitor:
                         r"^setup|installer|redist|prereq|dxsetup|launcher|updater|patcher|webhelper|"
                         r"easyanticheat|battleye|^beservice|cefprocess|cefsharp|webview|dotnet", re.I)
 
+    JAVA_EXES = {"javaw.exe", "java.exe"}
+    # Minecraft: Java Edition's game window ("Minecraft 1.21", "Minecraft* 1.20.1 - Singleplayer"),
+    # not the server window or a launcher
+    MINECRAFT_TITLE = re.compile(r"^Minecraft(?![\s:*-]*(?:server|launcher))(?:[\s:*]|$)", re.I)
+
     def __init__(self, post):
         self.post = post
+        self.minecraft = "Minecraft"   # library name for Minecraft, None when it's hidden
+        self.java_pids = set()         # Java processes whose window hasn't said "Minecraft" (yet)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
@@ -892,9 +936,12 @@ class Monitor:
             k = name_key(title)
             if k not in excluded_keys:
                 known[exe] = library.get(k, title)
+        mc = name_key("Minecraft")
         with self._lock:
             self.dirs, self.exes, self.known = dirs, exes, known
+            self.minecraft = None if mc in excluded_keys else library.get(mc, "Minecraft")
             self.pid_game = {}
+            self.java_pids = set()
 
     def match(self, exe):
         n = npath(exe)
@@ -919,6 +966,7 @@ class Monitor:
         self._stop.set()
         with self._lock:
             self.pid_game = {}
+            self.java_pids = set()
         self.running = {}
         self._last_names = None
         self._focus = None
@@ -943,10 +991,22 @@ class Monitor:
             alive = set(pids)
             for pid in [p for p in self.pid_game if p not in alive]:
                 del self.pid_game[pid]
+            self.java_pids &= alive
+            if flush:
+                self.java_pids = set()
             for pid in pids:
                 if pid not in self.pid_game:
                     exe = process_exe(pid)
                     self.pid_game[pid] = self.match(exe) if exe else None
+                    if exe and not self.pid_game[pid] and os.path.basename(exe).lower() in self.JAVA_EXES:
+                        self.java_pids.add(pid)
+            if self.java_pids and self.minecraft:
+                # Java's window can show up long after the process starts: look again every tick
+                for pid, titles in window_titles(self.java_pids).items():
+                    if pid in self.java_pids and any(self.MINECRAFT_TITLE.match(t.strip())
+                                                     and "launcher" not in t.lower() for t in titles):
+                        self.pid_game[pid] = self.minecraft
+                        self.java_pids.discard(pid)
             names = {g for g in self.pid_game.values() if g}
             fg = foreground_pid()
             focused = self.pid_game.get(fg) if fg else None
