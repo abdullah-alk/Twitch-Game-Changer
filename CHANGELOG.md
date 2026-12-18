@@ -27,6 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The `channel:manage:broadcast` permission is now used for the title and tags as well as the category. **No new permission is needed,** and you don't have to reconnect.
 
 ### Fixed
+- **Overwatch:** Blizzard renamed Overwatch 2 to *Overwatch* in February 2026. The app now shows it as Overwatch and finds its Twitch category and cover whether Twitch or Steam list it as "Overwatch" or "Overwatch 2". Your library entry, hidden-games entry and game profile move to the new name by themselves. Renamed games are a short list in the code, so future renames are a one-line fix.
 - **Two games running:** the category now follows the game you're actually playing. If you focus another running game for 15 seconds in a row, it switches to it. Focusing OBS, Discord or a browser keeps the current game. Before, the first game kept the category for as long as it was open.
 - **Wrong Twitch categories:** a game is only matched to a category with the same name, or the same name with an edition suffix such as "Definitive Edition" or "GOTY". A different sequel is never a match ("Portal 2" is not "Portal", and "Hades" is not "Hades II"). Anything else uses *Games + Demos*, and those games are looked up again after 3 days. Network errors are no longer cached, and saved categories from 2.0.0 that break these rules are looked up again.
 

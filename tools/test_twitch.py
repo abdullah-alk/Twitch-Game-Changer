@@ -99,8 +99,19 @@ GAMES["ELDEN RING"] = GAMES["Elden Ring"] = [{"id": "er", "name": "ELDEN RING", 
 assert c.find_category("Elden Ring Deluxe Edition") == ("er", "ELDEN RING")   # edition suffix is safe
 SEARCH["Little Nightmares II Enhanced Edition"] = [{"id": "ln2", "name": "Little Nightmares II"}]
 assert c.find_category("Little Nightmares Enhanced Edition") == ("ln2", "Little Nightmares II")  # alias respected
+# Overwatch 2 was renamed Overwatch: works whichever name Twitch lists it under,
+# while a real sequel number still never matches
 GAMES["Overwatch 2"] = [{"id": "ow2", "name": "Overwatch 2"}]
-assert c.find_category("Overwatch") == ("ow2", "Overwatch 2")
+assert c.find_category("Overwatch") == ("ow2", "Overwatch 2")            # Twitch still says "Overwatch 2"
+c.categories.clear()
+GAMES["Overwatch"] = [{"id": "ow", "name": "Overwatch"}]
+assert c.find_category("Overwatch") == ("ow", "Overwatch")                # Twitch renamed it too: today's name first
+assert M.same_game("Overwatch", "Overwatch 2") and not M.same_game("Portal", "Portal 2")
+assert not M.same_game("Hades", "Hades II")
+SEARCH["Overwatch"] = []; SEARCH["Overwatch 2"] = [{"id": "ow2", "name": "Overwatch 2"}]
+GAMES.pop("Overwatch"); GAMES.pop("Overwatch 2"); c.categories.clear()
+assert c.find_category("Overwatch") == ("ow2", "Overwatch 2")            # found through search under the old name
+assert M.current_name("Overwatch 2") == "Overwatch" and M.current_name("Hades") == "Hades"
 assert c.box_art("Portal 2", 10, 10) is None                       # never a wrong game's cover
 
 # fallback is cached for 3 days, then looked up again

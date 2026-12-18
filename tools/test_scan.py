@@ -91,7 +91,7 @@ labels = []
 games = sc.scan(excluded={M.name_key("Hidden One")}, progress=labels.append)
 for g in games: print(f"{g.name:28s} {g.platforms} dirs={len(g.dirs)} exes={[os.path.basename(e) for e in g.exes]}")
 names = {g.name for g in games}
-expect = {"Counter-Strike 2","Marvel Rivals","Fortnite","The Witcher 3: Wild Hunt","VALORANT","Overwatch 2","Apex Legends","Assassin's Creed Mirage","Forza Horizon 5"}
+expect = {"Counter-Strike 2","Marvel Rivals","Fortnite","The Witcher 3: Wild Hunt","VALORANT","Overwatch","Apex Legends","Assassin's Creed Mirage","Forza Horizon 5"}
 assert names == expect, names ^ expect
 mr = next(g for g in games if g.name == "Marvel Rivals"); assert mr.platforms == ["Steam","Epic Games"] and len(mr.dirs) == 2
 assert labels == ["Steam","Epic Games","GOG","Battle.net","Riot Games","Xbox","EA","Ubisoft"]

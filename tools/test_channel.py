@@ -239,3 +239,18 @@ print("LIVE-ONLY SETTING TESTS PASSED")
 # ---- VOD markers were removed: nothing ever posts to the markers endpoint, and no setting is left
 assert "markers" not in M.DEFAULT_SETTINGS and not hasattr(M.Twitch, "create_marker")
 print("MARKER REMOVAL TESTS PASSED")
+
+# ---- renamed games (Overwatch 2 -> Overwatch): library, hidden games and profiles move over
+import json
+json.dump({"version": 2, "games": [
+    {"name": "Overwatch 2", "platforms": ["Battle.net"], "dirs": ["/bn/Overwatch"], "exes": [], "manual": False},
+    {"name": "Overwatch", "platforms": ["Steam"], "dirs": ["/st/Overwatch"], "exes": [], "manual": False},
+    {"name": "Hades", "platforms": ["Steam"], "dirs": ["/g/hades"], "exes": [], "manual": False}]}, open(M.GAMES_FILE, "w"))
+lib = {g.name: g for g in M.load_games()}
+assert set(lib) == {"Overwatch", "Hades"}                                   # merged, not doubled
+assert set(lib["Overwatch"].dirs) == {"/st/Overwatch", "/bn/Overwatch"}
+assert set(lib["Overwatch"].platforms) == {"Steam", "Battle.net"}
+json.dump({"version": 1, "profiles": {"overwatch2": {"name": "Overwatch 2", "title": "Ranked grind"}}}, open(M.PROFILES_FILE, "w"))
+assert M.load_profiles() == {"overwatch": {"name": "Overwatch", "title": "Ranked grind"}}
+assert M.Monitor.__init__ and M.KNOWN_EXES["overwatch.exe"] == "Overwatch" and M.BATTLENET_CODES["Overwatch"] == "Pro"
+print("RENAME TESTS PASSED")

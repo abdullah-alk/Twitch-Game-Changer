@@ -312,13 +312,24 @@ def load_games():
     if data is None:
         return None
     items = data.get("games", []) if isinstance(data, dict) else data
-    games = []
+    games = {}
     for d in items:
         try:
-            games.append(Game.from_dict(d))
+            g = Game.from_dict(d)
         except Exception:
-            pass
-    return games
+            continue
+        g.name = current_name(g.name)  # a renamed game keeps its folders, just gets today's name
+        k = name_key(g.name)
+        if k in games:
+            for d_ in g.dirs:
+                games[k].add(d=d_)
+            for e in g.exes:
+                games[k].add(exe=e)
+            for p_ in g.platforms:
+                games[k].add(platform=p_)
+        else:
+            games[k] = g
+    return list(games.values())
 
 
 def save_games(games):
@@ -355,7 +366,7 @@ KNOWN_EXES = {
     "dota2.exe": "Dota 2",
     "r5apex.exe": "Apex Legends",
     "r5apex_dx12.exe": "Apex Legends",
-    "overwatch.exe": "Overwatch 2",
+    "overwatch.exe": "Overwatch",
     "gta5.exe": "Grand Theft Auto V",
     "gta5_enhanced.exe": "Grand Theft Auto V",
     "rdr2.exe": "Red Dead Redemption 2",
@@ -403,9 +414,33 @@ KNOWN_EXES = {
     "eurotrucks2.exe": "Euro Truck Simulator 2",
 }
 
+# Games that were officially renamed: old name_key -> today's name. Saved libraries, hidden
+# games and profiles under the old name are moved over when they load.
+GAME_RENAMES = {
+    "overwatch2": "Overwatch",  # Blizzard dropped the "2" in February 2026
+}
+# Older names a game may still be listed under on Twitch or Steam (name_key -> names). These are
+# tried after the real name; they're the same game, not a sequel, so the sequel rule doesn't apply.
+ALSO_KNOWN_AS = {
+    "overwatch": ["Overwatch 2"],
+}
+
+
+def current_name(name):
+    return GAME_RENAMES.get(name_key(name), name)
+
+
+def known_names(name):
+    return [name] + [n for n in ALSO_KNOWN_AS.get(name_key(name), []) if name_key(n) != name_key(name)]
+
+
+def same_game(name, candidate):
+    """Is `candidate` (a Twitch category / Steam listing) this game, under its name or an older one?"""
+    return any(category_matches(n, candidate) for n in known_names(name))
+
+
 # Twitch uses a different name for some games
 CATEGORY_ALIASES = {
-    "overwatch": "Overwatch 2",
     "counter-strike 2": "Counter-Strike",
     "counter-strike: global offensive": "Counter-Strike",
     "little nightmares enhanced edition": "Little Nightmares II Enhanced Edition",
@@ -466,8 +501,8 @@ def load_profiles():
             continue
         prof, err = validate_profile(v.get("title") or "", ", ".join(v.get("tags") or []))
         if prof and not err:
-            prof["name"] = str(v.get("name") or k)
-            out[k] = prof
+            prof["name"] = current_name(str(v.get("name") or k))
+            out[name_key(prof["name"])] = prof  # a renamed game's profile moves to its new name
     return out
 
 
@@ -556,7 +591,7 @@ class Scanner:
                           r"steamvr|wallpaper engine|steamworks|^spacewar$|\btest server\b|\bpublic test\b", re.I)
     RIOT_NAMES = {"valorant": "VALORANT", "league_of_legends": "League of Legends",
                   "bacon": "Legends of Runeterra", "lor": "Legends of Runeterra"}
-    BLIZZARD = {"overwatch": "Overwatch 2", "overwatch 2": "Overwatch 2", "world of warcraft": "World of Warcraft",
+    BLIZZARD = {"overwatch": "Overwatch", "overwatch 2": "Overwatch", "world of warcraft": "World of Warcraft",
                 "diablo iii": "Diablo III", "diablo iv": "Diablo IV", "hearthstone": "Hearthstone",
                 "starcraft ii": "StarCraft II", "starcraft": "StarCraft", "warcraft iii": "Warcraft III: Reforged",
                 "heroes of the storm": "Heroes of the Storm", "diablo ii resurrected": "Diablo II: Resurrected",
@@ -1341,7 +1376,7 @@ class Twitch:
             if e.get("fallback"):
                 good = not e.get("legacy") and time.time() - float(e.get("at") or 0) < FALLBACK_TTL
             else:
-                good = not e.get("legacy") or category_matches(self._query(game), e["name"])
+                good = not e.get("legacy") or same_game(self._query(game), e["name"])
                 if good and e.get("legacy"):
                     e.pop("legacy", None)
                     e["at"] = time.time()
@@ -1354,27 +1389,28 @@ class Twitch:
 
     def _lookup(self, query):
         """Ask Twitch. Returns (id, name, art, fallback) or None if Twitch couldn't be reached."""
-        names = [query]
-        base = strip_edition(query)
-        if name_key(base) != name_key(query):
-            names.append(base)
+        names = []
+        for n in known_names(query):  # today's name first, then older names Twitch may still use
+            for q in (n, strip_edition(n)):
+                if name_key(q) not in {name_key(x) for x in names}:
+                    names.append(q)
         for q in names:
             st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"name": q})
             if st == 200:
                 for g in (d or {}).get("data") or []:
-                    if category_matches(query, g.get("name", "")):
+                    if same_game(query, g.get("name", "")):
                         return g["id"], g["name"], g.get("box_art_url") or "", False
             elif st != 400:
                 return None  # offline / Twitch error: don't remember anything
-        st, d = self._api("GET", "https://api.twitch.tv/helix/search/categories", params={"query": query, "first": 20})
-        if st != 200:
-            return None
-        items = [i for i in ((d or {}).get("data") or []) if i.get("id") and i.get("name")]
-        qk = name_key(query)
-        best = (next((i for i in items if name_key(i["name"]) == qk), None)
-                or next((i for i in items if category_matches(query, i["name"])), None))
-        if best:
-            return best["id"], best["name"], best.get("box_art_url") or "", False
+        for n in known_names(query):
+            st, d = self._api("GET", "https://api.twitch.tv/helix/search/categories", params={"query": n, "first": 20})
+            if st != 200:
+                return None
+            items = [i for i in ((d or {}).get("data") or []) if i.get("id") and i.get("name")]
+            best = (next((i for i in items if name_key(i["name"]) == name_key(n)), None)
+                    or next((i for i in items if same_game(query, i["name"])), None))
+            if best:
+                return best["id"], best["name"], best.get("box_art_url") or "", False
         return GAMES_DEMOS[0], GAMES_DEMOS[1], "", True
 
     def find_category(self, game):
@@ -1617,7 +1653,7 @@ def find_main_exe(game):
 # ----------------------------------------------------------------------------
 LAUNCH_SCHEMES = ("steam://rungameid/", "com.epicgames.launcher://apps/", "uplay://launch/")
 RIOT_PRODUCTS = {"VALORANT": "valorant", "League of Legends": "league_of_legends", "Legends of Runeterra": "bacon"}
-BATTLENET_CODES = {"Overwatch 2": "Pro", "World of Warcraft": "WoW", "Diablo IV": "Fen", "Diablo III": "D3",
+BATTLENET_CODES = {"Overwatch": "Pro", "World of Warcraft": "WoW", "Diablo IV": "Fen", "Diablo III": "D3",
                    "Hearthstone": "WTCG", "StarCraft II": "S2", "StarCraft": "S1", "Heroes of the Storm": "Hero",
                    "Diablo II: Resurrected": "OSI", "Warcraft III: Reforged": "W3"}
 
@@ -1816,13 +1852,14 @@ def steam_custom_grid(appid):
 def steam_store_appid(name):
     """Look a non-Steam game up on the Steam store, for its cover. Only an exact (or edition-suffix)
     name match counts, like Twitch categories. Returns the app id or None."""
-    st, d = http("GET", "https://store.steampowered.com/api/storesearch/", params={"term": name, "l": "english", "cc": "US"},
-                 timeout=8)
-    if st != 200 or not isinstance(d, dict):
-        return None
-    for item in d.get("items") or []:
-        if item.get("id") and category_matches(name, str(item.get("name") or "")):
-            return str(item["id"])
+    for term in known_names(name):
+        st, d = http("GET", "https://store.steampowered.com/api/storesearch/",
+                     params={"term": term, "l": "english", "cc": "US"}, timeout=8)
+        if st != 200 or not isinstance(d, dict):
+            return None
+        for item in d.get("items") or []:
+            if item.get("id") and same_game(name, str(item.get("name") or "")):
+                return str(item["id"])
     return None
 
 
@@ -4533,7 +4570,7 @@ class App:
         self.closing = False
         self.settings = dict(DEFAULT_SETTINGS)
         self.settings.update(read_json(SETTINGS_FILE, {}) or {})
-        self.excluded = set((read_json(EXCLUDED_FILE, {}) or {}).get("excluded", []))
+        self.excluded = {current_name(n) for n in (read_json(EXCLUDED_FILE, {}) or {}).get("excluded", [])}
         loaded = load_games()
         self.first_run = loaded is None
         self.games = [g for g in (loaded or []) if name_key(g.name) not in self.excluded_keys()]
