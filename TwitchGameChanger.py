@@ -46,6 +46,8 @@ APP_NAME = "Twitch Game Changer"
 APP_VERSION = "2.0.0"
 GITHUB_REPO = "abdullah-alk/Twitch-Game-Changer"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+INSTALLER_ASSET = "TwitchGameChangerInstaller.exe"  # the only file the updater will ever run
 FEEDBACK_URL = "https://www.instagram.com/m84t1/"
 STARTUP_MODE = "--startup" in sys.argv
 INSTANCE_PORT = 47615
@@ -1703,11 +1705,18 @@ def check_for_update(force=False):
     latest = d.get("tag_name", "")
     if parse_version(latest) <= parse_version(APP_VERSION):
         return {"available": False}
-    assets = d.get("assets") or []
-    exe = (next((a for a in assets if "installer" in a["name"].lower() and a["name"].lower().endswith(".exe")), None)
-           or next((a for a in assets if a["name"].lower().endswith(".exe")), None))
+    exe = release_asset(d, INSTALLER_ASSET)
     return {"available": True, "version": latest.lstrip("vV"), "notes": d.get("body") or "",
-            "url": exe["browser_download_url"] if exe else None, "page": d.get("html_url")}
+            "url": exe, "page": d.get("html_url") or RELEASES_URL}
+
+
+def release_asset(release, name):
+    """Download URL of the release file called exactly `name` (HTTPS only), or None."""
+    for a in release.get("assets") or []:
+        url = a.get("browser_download_url") or ""
+        if a.get("name") == name and urllib.parse.urlsplit(url).scheme == "https":
+            return url
+    return None
 
 
 def download_update(url, progress):
