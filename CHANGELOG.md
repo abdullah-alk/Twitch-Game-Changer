@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Saved in `game_profiles.json`, so a rescan never loses them.
 - **"Only switch while I'm live"** setting, off by default. When it's on, nothing changes on Twitch until you're live, which is checked about once a minute. Going live with a game already running applies its category and profile within about a minute. The *Now playing* card says "Waiting for you to go live".
 - **Play button:** hover over a game in the list or grid and click play to start it. Games start through their own launcher, so sign-in, DRM and updates still work: Steam, Epic Games, the Riot Client, Battle.net, Ubisoft Connect and Xbox (PC Game Pass). Everything else starts from its own exe. Only launcher links and exes inside the game's folders are ever run.
+- **Better covers and icons:**
+  - Covers use your own custom Steam artwork first, then Steam's newer cache layout. Games from Epic, GOG, Xbox and others that are also on Steam get their cover from the Steam store, matched by exact name, so it's never a different game's cover.
+  - Icons are extracted at a large size and scaled down smoothly, so they're sharp instead of blurry. More sources are tried: the exe the game was actually seen running from, an exe named like the game, the game's `.ico` files and Xbox logos.
+  - Old cached art is made again once with the better sources.
 - **Hourly game scan:** newly installed games are found automatically. The scan runs once an hour, only when no game is running (otherwise it tries again 10 minutes later). It runs at Windows background priority, so it never competes with your game or OBS. It's the same scan as the **Scan for games** button (new games are added and uninstalled ones removed), just silent: you only get a toast when it finds something new.
 
 ### Changed

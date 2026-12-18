@@ -979,6 +979,7 @@ class Monitor:
         self.post = post
         self.minecraft = "Minecraft"   # library name for Minecraft, None when it's hidden
         self.java_pids = set()         # Java processes whose window hasn't said "Minecraft" (yet)
+        self.seen_exe = {}             # game name -> the exe it was seen running from
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
@@ -1072,6 +1073,8 @@ class Monitor:
                 if pid not in self.pid_game:
                     exe = process_exe(pid)
                     self.pid_game[pid] = self.match(exe) if exe else None
+                    if self.pid_game[pid] and exe.lower().endswith(".exe"):
+                        self.seen_exe.setdefault(self.pid_game[pid], exe)
                     if exe and not self.pid_game[pid] and os.path.basename(exe).lower() in self.JAVA_EXES:
                         self.java_pids.add(pid)
             if self.java_pids and self.minecraft:
@@ -1737,6 +1740,117 @@ def launch_game(game, opener=None):
     return False
 
 
+# ----------------------------------------------------------------------------
+# Where game art comes from (best first). Kept separate from the image code so it's testable.
+# ----------------------------------------------------------------------------
+def _top_files(d, exts, limit=200):
+    out = []
+    for f in listdir(d)[:limit]:
+        if f.lower().endswith(exts) and os.path.isfile(os.path.join(d, f)):
+            out.append(os.path.join(d, f))
+    return out
+
+
+def _xbox_logos(d):
+    """Logo images listed in an Xbox / Game Pass game's MicrosoftGame.config (largest first)."""
+    cfg = read_text(os.path.join(d, "MicrosoftGame.config"))
+    out = []
+    for attr in ("Square150x150Logo", "StoreLogo", "Square44x44Logo"):
+        m = re.search(attr + r'\s*=\s*"([^"]+)"', cfg)
+        if not m:
+            continue
+        rel = m.group(1).replace("\\", os.sep).replace("/", os.sep)
+        base, ext = os.path.splitext(os.path.join(d, rel))
+        folder = os.path.dirname(base)
+        stem = os.path.basename(base).lower()
+        found = [os.path.join(folder, f) for f in listdir(folder)
+                 if f.lower().startswith(stem) and f.lower().endswith(ext.lower() or ".png")]
+        found.sort(key=lambda f: -os.path.getsize(f))
+        out += found
+    return out
+
+
+def icon_sources(game, seen_exe=None):
+    """Files a game's icon can come from, best first: the exe it really ran from, its launch exe,
+    an exe named like the game, the main exe, its .ico files, then Xbox logos."""
+    out, seen = [], set()
+
+    def add(p):
+        if p and os.path.isfile(p) and npath(p) not in seen and not Monitor.IGNORE.search(os.path.basename(p)):
+            seen.add(npath(p))
+            out.append(p)
+    add(seen_exe)
+    for e in game.exes:
+        add(e)
+    gk = name_key(game.name)
+    for d in game.dirs:
+        for e in _top_files(d, (".exe",)):
+            stem = name_key(os.path.splitext(os.path.basename(e))[0])
+            if stem and len(stem) >= 3 and (stem in gk or gk in stem):
+                add(e)
+    add(find_main_exe(Game(game.name, game.platforms, game.dirs)))  # the folder's main exe, by its own merits
+    for d in game.dirs:
+        for f in sorted(_top_files(d, (".ico",)), key=lambda f: (not os.path.basename(f).lower().startswith("goggame"), f)):
+            add(f)
+        for f in _xbox_logos(d):
+            add(f)
+    return out
+
+
+def steam_custom_grid(appid):
+    """The cover you picked yourself in Steam (Library > Manage > Set custom artwork), if any."""
+    root = steam_root()
+    if not root or not appid:
+        return []
+    out = []
+    users = os.path.join(root, "userdata")
+    for u in listdir(users):
+        grid = os.path.join(users, u, "config", "grid")
+        for ext in (".png", ".jpg", ".jpeg"):
+            p = os.path.join(grid, f"{appid}p{ext}")
+            if os.path.isfile(p):
+                out.append(p)
+    return out
+
+
+def steam_store_appid(name):
+    """Look a non-Steam game up on the Steam store, for its cover. Only an exact (or edition-suffix)
+    name match counts, like Twitch categories. Returns the app id or None."""
+    st, d = http("GET", "https://store.steampowered.com/api/storesearch/", params={"term": name, "l": "english", "cc": "US"},
+                 timeout=8)
+    if st != 200 or not isinstance(d, dict):
+        return None
+    for item in d.get("items") or []:
+        if item.get("id") and category_matches(name, str(item.get("name") or "")):
+            return str(item["id"])
+    return None
+
+
+def cover_sources(game):
+    """Where a game's cover can come from, best first: ("file", path), ("url", url) or ("twitch", None)."""
+    appid = steam_appid(game) if "Steam" in game.platforms else None
+    out = [("file", p) for p in steam_custom_grid(appid)]
+    root = steam_root()
+    if appid and root:
+        lc = os.path.join(root, "appcache", "librarycache")
+        out += [("file", os.path.join(lc, f"{appid}_library_600x900_2x.jpg")),
+                ("file", os.path.join(lc, f"{appid}_library_600x900.jpg"))]
+        for r, _dirs, files in os.walk(os.path.join(lc, appid)):  # newer Steam: librarycache/<appid>/...
+            out += [("file", os.path.join(r, f)) for f in sorted(files) if f.startswith("library_600x900")]
+    if appid:
+        out += steam_cdn_covers(appid)
+    out.append(("twitch", None))
+    if not appid:
+        out.append(("steam_search", None))  # Epic / GOG / Xbox... games that are also on Steam
+    return out
+
+
+def steam_cdn_covers(appid):
+    return [("url", f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900_2x.jpg"),
+            ("url", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg"),
+            ("url", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900.jpg")]
+
+
 if IS_WIN:
     class _GUID(ctypes.Structure):
         _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
@@ -1888,9 +2002,24 @@ class Imaging:
             except Exception:
                 self.win = None
 
-    def icon_png(self, exe, size, dst):
+    def icon_png(self, src, size, dst):
+        """Icon from an exe/.ico (or a logo image), sharp at `size`: extracted large, then scaled
+        down with high-quality bicubic instead of letting Windows pick a blurry small one."""
+        if not self.win:
+            return False
         try:
-            return bool(self.win and self.win.icon_png(exe, size, dst))
+            if not src.lower().endswith((".exe", ".ico")):
+                return self.win.fit_png(src, dst, size, size)
+            tmp = dst + ".big.png"
+            try:
+                if self.win.icon_png(src, 256, tmp) and self.win.fit_png(tmp, dst, size, size):
+                    return True
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            return bool(self.win.icon_png(src, size, dst))
         except Exception:
             return False
 
@@ -1923,6 +2052,7 @@ class ArtStore:
     """Finds, converts and caches game icons and covers in a background thread.
     The UI only ever loads small ready-made PNGs from disk."""
     RETRY_AFTER = 7 * 24 * 3600
+    VERSION = 2   # bump when art gets better: older cached images and misses are made again
 
     def __init__(self, twitch, post, icon_px, cover_w, cover_h):
         ART_DIR.mkdir(parents=True, exist_ok=True)
@@ -1934,11 +2064,12 @@ class ArtStore:
         self.seq = 0
         self.pending = set()
         self.images = {}       # (kind, key) -> PhotoImage (UI thread only)
+        self.seen_exe = {}     # key -> exe the game was seen running from
         self._thread = None
 
     def path(self, kind, key):
         size = f"{self.icon_px}" if kind == "icon" else f"{self.cover_w}x{self.cover_h}"
-        return ART_DIR / f"{kind}_{key}_{size}.png"
+        return ART_DIR / f"{kind}_{key}_{size}_v{self.VERSION}.png"
 
     def get(self, kind, game):
         """UI thread: return a PhotoImage, or None (and queue the work)."""
@@ -1957,7 +2088,7 @@ class ArtStore:
         with self.lock:
             entry = self.index.get(f"{kind}:{key}")
         if entry:
-            fresh = time.time() - entry.get("t", 0) < self.RETRY_AFTER
+            fresh = time.time() - entry.get("t", 0) < self.RETRY_AFTER and entry.get("v") == self.VERSION
             twitch_new = kind == "cover" and self.twitch.connected and not entry.get("tw")
             if fresh and not twitch_new:
                 self.images[ik] = None
@@ -1977,6 +2108,18 @@ class ArtStore:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
 
+    def note_exe(self, game, exe):
+        """UI thread: the game was seen running from `exe`. If it has no icon yet, try that exe."""
+        key = name_key(game.name)
+        if not exe or self.seen_exe.get(key) == exe:
+            return
+        self.seen_exe[key] = exe
+        with self.lock:
+            entry = self.index.get(f"icon:{key}")
+        if entry and not entry.get("ok"):
+            self.images.pop(("icon", key), None)
+            self.request("icon", game)
+
     def forget_misses(self):
         """After connecting Twitch, try again for games that had no cover."""
         self.images = {k: v for k, v in self.images.items() if v is not None}
@@ -1986,7 +2129,18 @@ class ArtStore:
         self.pending.discard((kind, key))
         self.images.pop((kind, key), None)
 
+    def _clean_old(self):
+        """Delete art made by older versions (it's only a cache; it's made again, better)."""
+        suffix = f"_v{self.VERSION}.png"
+        for f in listdir(ART_DIR):
+            if f.startswith(("icon_", "cover_")) and f.endswith(".png") and not f.endswith(suffix):
+                try:
+                    os.remove(ART_DIR / f)
+                except OSError:
+                    pass
+
     def _run(self):
+        self._clean_old()
         imaging = Imaging()
         while True:
             _, _, kind, key, game = self.q.get()
@@ -1996,38 +2150,31 @@ class ArtStore:
             except Exception:
                 ok = False
             with self.lock:
-                self.index[f"{kind}:{key}"] = {"ok": ok, "t": time.time(), "tw": self.twitch.connected}
+                self.index[f"{kind}:{key}"] = {"ok": ok, "t": time.time(), "tw": self.twitch.connected, "v": self.VERSION}
                 write_json(ART_DIR / "index.json", self.index)
             self.post("art", (kind, key))
 
     def _make_icon(self, imaging, game, key):
-        exe = find_main_exe(game)
-        return bool(exe) and imaging.icon_png(exe, self.icon_px, str(self.path("icon", key)))
+        dst = str(self.path("icon", key))
+        return any(imaging.icon_png(src, self.icon_px, dst) for src in icon_sources(game, self.seen_exe.get(key)))
 
     def _make_cover(self, imaging, game, key):
         dst = str(self.path("cover", key))
         tmp = str(ART_DIR / f"_dl_{key}.img")
-        sources = []
-        if "Steam" in game.platforms:
-            appid = steam_appid(game)
-            root = steam_root()
-            if appid and root:
-                lc = os.path.join(root, "appcache", "librarycache")
-                sources += [("file", os.path.join(lc, f"{appid}_library_600x900_2x.jpg")),
-                            ("file", os.path.join(lc, f"{appid}_library_600x900.jpg"))]
-                for r, _dirs, files in os.walk(os.path.join(lc, appid)):
-                    sources += [("file", os.path.join(r, f)) for f in files if f.startswith("library_600x900")]
-            if appid:
-                sources += [("url", f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900_2x.jpg"),
-                            ("url", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900.jpg")]
-        sources.append(("twitch", None))
-        for kind, src in sources:
+        big = self.cover_w > 285
+        sources = cover_sources(game)
+        while sources:
+            kind, src = sources.pop(0)
             if kind == "file":
                 if os.path.isfile(src) and imaging.fit_png(src, dst, self.cover_w, self.cover_h):
                     return True
                 continue
+            if kind == "steam_search":
+                appid = steam_store_appid(game.name)
+                if appid:
+                    sources = steam_cdn_covers(appid) + sources
+                continue
             if kind == "twitch":
-                big = self.cover_w > 285
                 src = self.twitch.box_art(game.name, 570 if big else 285, 760 if big else 380)
                 if not src:
                     continue
@@ -4431,6 +4578,10 @@ class App:
             lib.draw_card()
             self.sidebar._draw_bottom()
         elif kind == "running":
+            for n in set(p) - self.running_names:
+                g = next((g for g in self.games if g.name == n), None)
+                if g:
+                    self.art.note_exe(g, self.monitor.seen_exe.get(n))
             self.running_names = set(p)
             if self.page == "library":
                 lib.list.redraw()
