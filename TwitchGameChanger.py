@@ -915,6 +915,19 @@ if IS_WIN:
             _pu32.EnumWindows(_WNDENUMPROC(cb), 0)
         return out
 
+    _pk32.GetCurrentThread.argtypes = []
+    _pk32.GetCurrentThread.restype = wintypes.HANDLE
+    _pk32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    _pk32.SetThreadPriority.restype = wintypes.BOOL
+
+    def background_priority():
+        """Run the calling thread in Windows background mode: lowest CPU, disk and memory priority,
+        so a scan never competes with your game or OBS."""
+        try:
+            return bool(_pk32.SetThreadPriority(_pk32.GetCurrentThread(), 0x00010000))  # THREAD_MODE_BACKGROUND_BEGIN
+        except Exception:
+            return False
+
     def foreground_pid():
         """PID of the window you're using right now, or None."""
         hwnd = _pu32.GetForegroundWindow()
@@ -936,6 +949,9 @@ else:
 
     def foreground_pid():
         return None
+
+    def background_priority():
+        return False
 
     def window_titles(pids):
         return {}
@@ -4170,7 +4186,7 @@ class App:
         self.running_names = set()
         self.category_status = {}
         self.update_info = None
-        self.scanning = False
+        self.scanning = None     # None, "manual" (you clicked Scan) or "auto" (the quiet hourly scan)
 
         root.title(APP_NAME)
         root.configure(bg=C["bg"])
@@ -4255,6 +4271,7 @@ class App:
         if self.twitch.connected:
             self.refresh_current_category()
         threading.Thread(target=lambda: self.post("update", check_for_update()), daemon=True).start()
+        self.root.after(self.AUTO_SCAN_EVERY * 1000, self._auto_scan)
         self._token_upkeep()
         self._tick_ui()
 
@@ -4328,7 +4345,8 @@ class App:
             if self.page == "twitch":
                 self.pages["twitch"].draw()
         elif kind == "scan_progress":
-            lib.update_subtitle(f"Looking for {p} games…")
+            if self.scanning == "manual":
+                lib.update_subtitle(f"Looking for {p} games…")
         elif kind == "scan_done":
             self.finish_scan(p)
         elif kind == "device":
@@ -4409,29 +4427,69 @@ class App:
     def save_excluded(self):
         write_json(EXCLUDED_FILE, {"excluded": sorted(self.excluded)})
 
-    def scan(self):
-        if self.scanning:
+    AUTO_SCAN_EVERY = 3600   # seconds: look for newly installed games once an hour
+    AUTO_SCAN_BUSY = 600     # a game is running: try again in 10 minutes instead
+
+    def _auto_scan(self):
+        """Hourly quiet rescan. Skipped while you're playing, so it never touches a running game."""
+        if self.closing:
             return
-        self.scanning = True
-        btn = self.pages["library"].scan_btn
-        btn.set_loading(True)
-        btn.set_text("Scanning…")
-        self.pages["library"].draw_card()
+        busy = bool(self.scanning or self.monitor.current or self.running_names)
+        if not busy:
+            self.scan(auto=True)
+        self.root.after((self.AUTO_SCAN_BUSY if busy else self.AUTO_SCAN_EVERY) * 1000, self._auto_scan)
+
+    def scan(self, auto=False):
+        if self.scanning:
+            if self.scanning == "auto" and not auto:  # you clicked Scan during a quiet scan: show it
+                self.scanning = "manual"
+                self._scan_busy_ui()
+            return
+        self.scanning = "auto" if auto else "manual"
+        if not auto:
+            self._scan_busy_ui()
         ex = self.excluded_keys()
 
         def work():
+            if auto:
+                background_priority()
             games = Scanner().scan(ex, progress=lambda label: self.post("scan_progress", label))
             self.post("scan_done", games)
         threading.Thread(target=work, daemon=True).start()
 
+    def _scan_busy_ui(self):
+        btn = self.pages["library"].scan_btn
+        btn.set_loading(True)
+        btn.set_text("Scanning…")
+        self.pages["library"].draw_card()
+
     def finish_scan(self, found):
-        self.scanning = False
+        auto = self.scanning == "auto"
+        self.scanning = None
+        hidden = self.excluded_keys()
+        found = [g for g in found if name_key(g.name) not in hidden]  # hidden while the scan ran
         before = {name_key(g.name) for g in self.games}
         keys = {name_key(g.name) for g in found}
-        for g in self.games:  # keep games you added yourself
-            if g.manual and name_key(g.name) not in keys:
+        for g in self.games:
+            # keep games you added yourself. The quiet hourly scan also never removes a game (an
+            # unplugged drive shouldn't empty your library): that only happens when you click Scan.
+            if (g.manual or auto) and name_key(g.name) not in keys and name_key(g.name) not in hidden:
                 found.append(g)
         found.sort(key=lambda g: g.name.lower())
+        if auto:
+            if [g.to_dict() for g in found] == [g.to_dict() for g in self.games]:
+                return  # nothing changed: don't touch the file, the list or the game monitor
+            self.games = found
+            save_games(self.games)
+            self.monitor.set_games(self.games, self.excluded_keys())
+            lib = self.pages["library"]
+            lib.apply_filter(animate=False)
+            lib.draw_chips()
+            self.sidebar.draw()
+            new = len(keys - before)
+            if new:
+                self.toast.show(f"Found {new} new game{'s' if new != 1 else ''}", "ok")
+            return
         self.games = found
         save_games(self.games)
         self.monitor.set_games(self.games, self.excluded_keys())
