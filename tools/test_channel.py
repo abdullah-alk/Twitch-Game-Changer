@@ -1,4 +1,4 @@
-"""Channel update tests: manual category protection, game profiles, live-only mode and VOD markers.
+"""Channel update tests: manual category protection, game profiles and live-only mode.
 A fake Twitch API that remembers the channel - no real network calls."""
 import os, sys, tempfile, threading, time
 from unittest import mock
@@ -11,7 +11,6 @@ CH = {}
 API = {"read_fail": False, "patch_fail": False}
 PATCHES = []
 STREAM = {"live": False, "fail": False, "calls": 0}
-MARKERS, MARKER = [], {"status": 200}
 
 
 def reset(game_id="509658", name="Just Chatting"):
@@ -33,9 +32,6 @@ def fake_http(method, url, params=None, data=None, json_body=None, headers=None,
         if STREAM["fail"]:
             return 0, None
         return 200, {"data": [{"type": "live", "user_id": "42"}] if STREAM["live"] else []}
-    if path.endswith("/helix/streams/markers") and method == "POST":
-        MARKERS.append(json_body)
-        return MARKER["status"], ({"data": [{"id": "m1"}]} if MARKER["status"] == 200 else {"message": "x"})
     if path.endswith("/helix/channels") and method == "GET":
         return (0, None) if API["read_fail"] else (200, {"data": [dict(CH)]})
     if path.endswith("/helix/channels") and method == "PATCH":
@@ -240,52 +236,6 @@ app.worker.wake.assert_called_once()
 assert app.live_wait is None
 print("LIVE-ONLY SETTING TESTS PASSED")
 
-# ---- 9. VOD markers
-SET.update(live_only=False, markers=True); STREAM.update(live=True, fail=False)
-reset(); MARKERS.clear(); MARKER["status"] = 200
-assert run("ELDEN RING") == "done"
-assert MARKERS == [{"user_id": "42", "description": "Now playing: ELDEN RING"}]
-assert run("ELDEN RING") == "done" and len(MARKERS) == 1          # category didn't really change -> no marker
-assert run(None, force=False) == "done" and MARKERS[-1]["description"] == "Just Chatting"
-long_name = "A" * 200
-CATS[long_name] = "long"
-run(long_name)
-assert len(MARKERS[-1]["description"]) == 140 and MARKERS[-1]["description"].startswith("Now playing: AAA")
-# markers fail when offline / VODs are off / anything else: never an error, never affects the category
-for status in (404, 400, 401, 403, 500, 0):
-    reset(); MARKERS.clear(); MARKER["status"] = status
-    assert run("Hades") == "done" and CH["game_id"] == "hd" and len(MARKERS) == 1   # tried once, not retried
-    assert ("category", (True, "Hades", "Hades")) in posts
-    assert not any(k == "category" and not p[0] for k, p in posts), posts
-    assert not any(k == "toast" for k, p in posts)
-M.Twitch._api_real = M.Twitch._api
-def boom(self, method, url, **kw):
-    if "markers" in url:
-        raise RuntimeError("network exploded")
-    return M.Twitch._api_real(self, method, url, **kw)
-M.Twitch._api = boom
-reset()
-assert run("ELDEN RING") == "done" and CH["game_id"] == "er"           # even an exception is swallowed
-M.Twitch._api = M.Twitch._api_real
-MARKER["status"] = 200
-# no duplicate from a retry: the PATCH went through but its reply was lost
-reset(); MARKERS.clear()
-API["patch_fail"] = True
-assert run("Hades") == "retry" and MARKERS == []
-API["patch_fail"] = False
-CH.update(game_id="hd", game_name="Hades")                             # ...because Twitch did apply it
-assert run("Hades") == "done" and MARKERS == []
-# channel can't be read before a launch: the category is still set, but no marker (can't tell if it changed)
-reset(); MARKERS.clear(); API["read_fail"] = True
-assert run("ELDEN RING") == "done" and CH["game_id"] == "er" and MARKERS == []
-API["read_fail"] = False
-# setting off -> no markers, and no extra read before a launch
-SET["markers"] = False; reset(); MARKERS.clear()
-assert run("Hades") == "done" and MARKERS == []
-assert M.DEFAULT_SETTINGS["markers"] is True
-# live-only + markers: the marker comes with the change once you're live
-SET.update(markers=True, live_only=True); STREAM["live"] = False; reset(); MARKERS.clear()
-assert run("Hades") == "wait_live" and MARKERS == []
-STREAM["live"] = True
-assert run("Hades") == "done" and [m["description"] for m in MARKERS] == ["Now playing: Hades"]
-print("MARKER TESTS PASSED")
+# ---- VOD markers were removed: nothing ever posts to the markers endpoint, and no setting is left
+assert "markers" not in M.DEFAULT_SETTINGS and not hasattr(M.Twitch, "create_marker")
+print("MARKER REMOVAL TESTS PASSED")

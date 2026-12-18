@@ -13,12 +13,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Saved in `game_profiles.json`, so a rescan never loses them.
 - **"Only switch while I'm live"** setting, off by default. When it's on, nothing changes on Twitch until you're live, which is checked about once a minute. Going live with a game already running applies its category and profile within about a minute. The *Now playing* card says "Waiting for you to go live".
 - **Hourly game scan:** newly installed games are found automatically. The scan runs once an hour, only when no game is running (otherwise it tries again 10 minutes later). It runs at Windows background priority, so it never competes with your game or OBS. It's silent unless it finds something new, and it never removes games. Removing uninstalled games still happens only when you click **Scan for games**.
-- **VOD markers:** after the category changes, a stream marker such as "Now playing: Elden Ring" is added so the moment is easy to find in your VOD. On by default (*"Add a VOD marker when the game changes"*). There's no marker when nothing really changed, and a failed marker (offline, VODs off) is silent.
 
 ### Changed
 - **Your own category choice is respected.** When a game closes, or when you alt-tab back to a game that was already running, the app first reads your channel's category. It only changes it if it's still the one the app set. If you picked something else on Twitch, it's left alone. Launching a game still sets its category.
 - **The Twitch page scrolls,** so every setting stays reachable in small windows.
-- The `channel:manage:broadcast` permission is now used for the title, tags and stream markers as well as the category. **No new permission is needed,** and you don't have to reconnect.
+- The `channel:manage:broadcast` permission is now used for the title and tags as well as the category. **No new permission is needed,** and you don't have to reconnect.
 
 ### Fixed
 - **Two games running:** the category now follows the game you're actually playing. If you focus another running game for 15 seconds in a row, it switches to it. Focusing OBS, Discord or a browser keeps the current game. Before, the first game kept the category for as long as it was open.

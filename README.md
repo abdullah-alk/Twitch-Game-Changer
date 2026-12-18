@@ -1,6 +1,6 @@
 # Twitch Game Changer
 
-**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.** It can also set a stream title and tags per game, and drop a VOD marker at every game change.
+**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.** It can also set a stream title and tags per game.
 No more "you're still in Just Chatting" messages in chat.
 
 ![Library](images/library.png)
@@ -24,7 +24,6 @@ It's built to run all day while you stream, using almost no CPU or memory.
   - **Changed your category by hand?** It stays. When a game closes, or you go back to a game that was already running, the app only switches if the category is still the one it set. Launching a game always sets that game's category.
 - **Game profiles (optional):** give a game its own stream title and tags. They're applied together with the category when you launch that game. Empty fields are never touched, and nothing is restored when the game closes.
 - **Only switch while I'm live (optional):** nothing changes on Twitch until you go live. Go live with a game already running and its category is set within about a minute.
-- **VOD markers:** every game change adds a marker like *"Now playing: Elden Ring"* to your VOD, so highlights are easy to find. You can turn this off.
 - **Finds your games on every major launcher:** Steam, Epic Games, GOG, Battle.net, Riot Games, Xbox (PC Game Pass), EA app and Ubisoft Connect.
   - Games in custom install folders are found too.
   - New installs are picked up by themselves: a quiet scan runs once an hour, at low priority, and only when no game is running.
@@ -90,7 +89,6 @@ That's it. Start a game and the *Now playing* card shows it, along with the cate
 - **Settings** (Twitch tab):
   - Turn off *"Switch to Just Chatting when I close a game"* to keep the last game's category.
   - Turn on *"Only switch while I'm live"* if you don't want anything changed while you're offline.
-  - Turn off *"Add a VOD marker when the game changes"* if you don't want markers.
   - Turn notifications on or off.
 
 ## Privacy & safety
@@ -99,7 +97,6 @@ That's it. Start a game and the *Now playing* card shows it, along with the cate
 - **One permission only:** *Manage your broadcast* (`channel:manage:broadcast`). The app uses it to:
   - change your category,
   - set the title and tags from a game profile, if you made one,
-  - add VOD markers, unless you turn them off,
   - read your current category, so it never overwrites one you picked yourself.
 
   Checking whether you're live needs no extra permission.
@@ -107,7 +104,7 @@ That's it. Start a game and the *Now playing* card shows it, along with the cate
 - **Stored encrypted.** The sign-in is encrypted with Windows DPAPI, which ties it to your Windows account and this app. It's only ever sent to Twitch, and only over HTTPS.
 - **Disconnect any time.** Disconnecting also cancels the sign-in on Twitch's side.
 - **No tracking or telemetry.** The app only talks to:
-  - Twitch, for your category, title, tags and markers, and to check whether you're live.
+  - Twitch, for your category, title and tags, and to check whether you're live.
   - GitHub, to check for updates.
   - Steam's and Twitch's image servers, for game covers.
 - **Your data stays on your PC** in `%APPDATA%\TwitchGameChanger`. The uninstaller asks whether to delete it.
