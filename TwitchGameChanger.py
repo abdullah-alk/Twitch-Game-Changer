@@ -776,6 +776,22 @@ if IS_WIN:
             return None
         finally:
             _pk32.CloseHandle(h)
+
+    _pu32 = ctypes.WinDLL("user32")
+    _pu32.GetForegroundWindow.argtypes = []
+    _pu32.GetForegroundWindow.restype = wintypes.HWND
+    _pu32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _pu32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    def foreground_pid():
+        """PID of the window you're using right now, or None."""
+        hwnd = _pu32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD()
+        if not _pu32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+            return None
+        return pid.value or None
 else:
     def list_pids():
         return [int(p) for p in listdir("/proc") if p.isdigit()]
@@ -786,6 +802,9 @@ else:
         except OSError:
             return None
 
+    def foreground_pid():
+        return None
+
 
 # ----------------------------------------------------------------------------
 # Game monitor
@@ -795,6 +814,7 @@ class Monitor:
     loop costs almost nothing even when it runs all day."""
     INTERVAL = 3.0       # seconds between checks
     GRACE = 6.0          # seconds a game must be gone before we call it closed
+    FOCUS_SWITCH = 15.0  # seconds another running game must stay focused before we switch to it
     FLUSH_EVERY = 20     # re-inspect every process once a minute (handles PID reuse)
     IGNORE = re.compile(r"^unins|uninstall|crash(report|handler|pad|sender|_?reporter)|bugreport|errorreport|"
                         r"^setup|installer|redist|prereq|dxsetup|launcher|updater|patcher|webhelper|"
@@ -811,6 +831,7 @@ class Monitor:
         self.current = None
         self._empty_since = None
         self._last_names = None
+        self._focus = None       # (other game you're focused on, since when)
 
     @property
     def active(self):
@@ -859,6 +880,7 @@ class Monitor:
             self.pid_game = {}
         self.running = {}
         self._last_names = None
+        self._focus = None
         if self.current is not None:
             self.current = None
 
@@ -872,7 +894,7 @@ class Monitor:
             tick += 1
             stop.wait(self.INTERVAL)
 
-    def _tick(self, flush):
+    def _tick(self, flush, now=None):
         with self._lock:
             if flush:
                 self.pid_game = {}
@@ -885,7 +907,9 @@ class Monitor:
                     exe = process_exe(pid)
                     self.pid_game[pid] = self.match(exe) if exe else None
             names = {g for g in self.pid_game.values() if g}
-        now = time.time()
+            fg = foreground_pid()
+            focused = self.pid_game.get(fg) if fg else None
+        now = time.time() if now is None else now
         for n in names:
             self.running.setdefault(n, now)
         for n in [n for n in self.running if n not in names]:
@@ -893,13 +917,15 @@ class Monitor:
 
         if self.running:
             self._empty_since = None
-            target = self.current if self.current in self.running else max(self.running, key=self.running.get)
+            target = self._pick(focused, now)
         elif self.current is None:
             target = None
         else:
             if self._empty_since is None:
                 self._empty_since = now
             target = None if now - self._empty_since >= self.GRACE else self.current
+        if target is None or len(self.running) < 2:
+            self._focus = None
 
         if names != self._last_names:
             self._last_names = names
@@ -907,6 +933,24 @@ class Monitor:
         if target != self.current:
             prev, self.current = self.current, target
             self.post("game", (target, prev))
+
+    def _pick(self, focused, now):
+        """Which running game is "the" game. `focused` is the game whose window has focus
+        (None when it's OBS, Discord, a browser...)."""
+        if len(self.running) == 1:
+            return next(iter(self.running))
+        if self.current not in self.running:  # nothing yet, or the current game just closed
+            self._focus = None
+            return focused if focused in self.running else max(self.running, key=self.running.get)
+        if not focused or focused == self.current:
+            self._focus = None  # a non-game window or the current game: keep it
+            return self.current
+        if not self._focus or self._focus[0] != focused:
+            self._focus = (focused, now)  # another game got focus: start the clock
+        if now - self._focus[1] >= self.FOCUS_SWITCH:
+            self._focus = None
+            return focused
+        return self.current
 
 
 # ----------------------------------------------------------------------------
