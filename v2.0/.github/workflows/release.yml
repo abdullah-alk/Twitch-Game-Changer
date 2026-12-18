@@ -1,0 +1,99 @@
+# Builds TwitchGameChanger.exe + the installer on GitHub's free Windows machines and
+# attaches them to a GitHub Release.
+#
+# How to release:  set APP_VERSION in TwitchGameChanger.py (e.g. "2.0.1"), commit,
+# then push a matching tag:   git tag v2.0.1 && git push origin v2.0.1
+#
+# This file assumes the v2.0 files sit at the repository root
+# (TwitchGameChanger.py, icons.py, icon.ico, TwitchGameChanger.spec, installer.iss).
+name: Build and release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write        # create the release
+  id-token: write        # build attestation
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path TwitchGameChanger.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { Write-Error "Tag ${{ github.ref_name }} but APP_VERSION is $v"; exit 1 }
+          "APP_VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Read app version (manual runs)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path TwitchGameChanger.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "APP_VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Build the app (PyInstaller, folder build)
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          pyinstaller --noconfirm TwitchGameChanger.spec
+
+      - name: Smoke test - the exe exists and has its files
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/TwitchGameChanger/TwitchGameChanger.exe)) { Write-Error "exe missing"; exit 1 }
+          Get-ChildItem dist/TwitchGameChanger | Select-Object Name, Length
+
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $h = Get-FileHash -Algorithm SHA256 Output/TwitchGameChangerInstaller.exe
+          "$($h.Hash)  TwitchGameChangerInstaller.exe" | Out-File -Encoding ASCII Output/SHA256SUMS.txt
+          Get-Content Output/SHA256SUMS.txt
+
+      - uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: Output/TwitchGameChangerInstaller.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TwitchGameChanger-${{ env.APP_VERSION }}
+          path: |
+            Output/TwitchGameChangerInstaller.exe
+            Output/SHA256SUMS.txt
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Output/TwitchGameChangerInstaller.exe
+            Output/SHA256SUMS.txt
+          generate_release_notes: true
+          body: |
+            ## Twitch Game Changer ${{ env.APP_VERSION }}
+            **Download `TwitchGameChangerInstaller.exe` and run it.** No admin rights needed.
+            Already installed? The app updates itself - look for "Update ready" in the sidebar.
+
+            If Windows shows "Windows protected your PC", click **More info → Run anyway**
+            (the app isn't code-signed yet). Verify the download:
+            `gh attestation verify TwitchGameChangerInstaller.exe --repo ${{ github.repository }}`
