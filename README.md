@@ -1,6 +1,6 @@
 # Twitch Game Changer
 
-**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.**
+**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.** It can also set a stream title and tags per game, and drop a VOD marker at every game change.
 No more "you're still in Just Chatting" messages in chat.
 
 ![Library](images/library.png)
@@ -21,6 +21,10 @@ It's built to run all day while you stream, using almost no CPU or memory.
 
 - **Automatic category switching.** Start a game and your category changes. Close it and you go back to *Just Chatting* (you can turn that off).
   - **Two games open?** It follows the one you're playing: switch to the other game and keep it in focus for 15 seconds. Clicking over to OBS, Discord or your browser never changes it.
+  - **Changed your category by hand?** It stays. When a game closes, or you go back to a game that was already running, the app only switches if the category is still the one it set. Launching a game always sets that game's category.
+- **Game profiles (optional):** give a game its own stream title and tags. They're applied together with the category when you launch that game. Empty fields are never touched, and nothing is restored when the game closes.
+- **Only switch while I'm live (optional):** nothing changes on Twitch until you go live. Go live with a game already running and its category is set within about a minute.
+- **VOD markers:** every game change adds a marker like *"Now playing: Elden Ring"* to your VOD, so highlights are easy to find. You can turn this off.
 - **Finds your games on every major launcher:** Steam, Epic Games, GOG, Battle.net, Riot Games, Xbox (PC Game Pass), EA app and Ubisoft Connect.
   - Games in custom install folders are found too.
   - A game installed on several launchers shows up once.
@@ -29,6 +33,7 @@ It's built to run all day while you stream, using almost no CPU or memory.
   - Any game process started from a game's install folder counts as that game.
   - Launchers, crash reporters and anti-cheat programs are ignored.
   - More than 50 popular games (VALORANT, CS2, LoL, Fortnite, Apex and more) are recognised even if they were never scanned.
+  - **Minecraft: Java Edition** is recognised by its game window, including modded versions. Launchers and other Java programs are ignored.
 - **The right Twitch category, never a random one.**
   - Only the same name counts, or the same name with an edition suffix like "Deluxe Edition" or "GOTY".
   - A different sequel never counts: *Portal 2* is never set as *Portal*.
@@ -79,20 +84,29 @@ That's it. Start a game and the *Now playing* card shows it, along with the cate
 **Tips**
 - **A game wasn't found?** Click **Add game** and pick its install folder. Anything launched from that folder counts as that game.
 - **Hide something that isn't a game:** hover over it and click the eye icon. You can bring it back from **Hidden games**.
+- **Set a title and tags for a game:** hover over it and click the pencil. Fill in only what you want changed. Games with a profile show a *Profile* chip.
 - **Closing the window keeps the app running in the tray.** Right-click the tray icon to quit or to turn detection on and off.
 - **Settings** (Twitch tab):
   - Turn off *"Switch to Just Chatting when I close a game"* to keep the last game's category.
+  - Turn on *"Only switch while I'm live"* if you don't want anything changed while you're offline.
+  - Turn off *"Add a VOD marker when the game changes"* if you don't want markers.
   - Turn notifications on or off.
 
 ## Privacy & safety
 
 - **You sign in on twitch.tv.** The app uses Twitch's device sign-in, the flow Twitch recommends for desktop apps. Your password never touches the app, and no secret key is built into it.
-- **One permission only:** *Manage your broadcast* (`channel:manage:broadcast`). The app uses it only to change your category.
+- **One permission only:** *Manage your broadcast* (`channel:manage:broadcast`). The app uses it to:
+  - change your category,
+  - set the title and tags from a game profile, if you made one,
+  - add VOD markers, unless you turn them off,
+  - read your current category, so it never overwrites one you picked yourself.
+
+  Checking whether you're live needs no extra permission.
 - **Tokens are checked.** Before saving a sign-in, the app confirms with Twitch that the token was made for this app with only that permission. The app checks again every hour.
 - **Stored encrypted.** The sign-in is encrypted with Windows DPAPI, which ties it to your Windows account and this app. It's only ever sent to Twitch, and only over HTTPS.
 - **Disconnect any time.** Disconnecting also cancels the sign-in on Twitch's side.
 - **No tracking or telemetry.** The app only talks to:
-  - Twitch, to set your category.
+  - Twitch, for your category, title, tags and markers, and to check whether you're live.
   - GitHub, to check for updates.
   - Steam's and Twitch's image servers, for game covers.
 - **Your data stays on your PC** in `%APPDATA%\TwitchGameChanger`. The uninstaller asks whether to delete it.
@@ -126,7 +140,7 @@ Or let GitHub do it: push a tag that is `v` plus `APP_VERSION`, such as `v2.0.1`
 | `icons.py` | Built-in UI icons as small PNGs, generated by `tools/build_icons.py`. |
 | `TwitchGameChanger.spec` | PyInstaller build settings. |
 | `installer.iss` | Inno Setup installer script. |
-| `tools/test_*.py` | Tests with fake launchers, fake processes, a fake Twitch API and a fake GitHub. Run each one with `python tools/test_scan.py`, `python tools/test_monitor.py`, `python tools/test_twitch.py` and `python tools/test_update.py`. |
+| `tools/test_*.py` | Tests with fake launchers, fake processes, a fake Twitch API and a fake GitHub. Run each one with `python tools/test_scan.py`, `python tools/test_monitor.py`, `python tools/test_twitch.py`, `python tools/test_channel.py` and `python tools/test_update.py`. |
 
 ## FAQ
 

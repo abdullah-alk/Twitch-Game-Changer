@@ -3772,8 +3772,7 @@ class TwitchPage(Page):
         cv.create_text(tx, px(32), text="Connect your Twitch account", anchor="w", fill=C["text"], font=F["h2"])
         cv.create_text(tx, px(56), text="Takes about 10 seconds. You approve it on twitch.tv - this app never sees your password.",
                        anchor="w", fill=C["muted"], font=F["body"])
-        self._bullet(cv, tx, px(96), "shield", "One permission only. Twitch calls it “Manage your broadcast” - "
-                     "the app uses it just to change your category.")
+        self._bullet(cv, tx, px(96), "shield", "One permission only: “Manage your broadcast” - for category, title, tags, markers.")
         self._bullet(cv, tx, px(124), "lock", "Sign-in happens in your browser. No password or secret key is stored in this app.")
         self._bullet(cv, tx, px(152), "key", "Your sign-in is encrypted for your Windows account and never leaves this PC.")
         if self.app.twitch.lost_login:
