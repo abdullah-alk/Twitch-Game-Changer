@@ -3,7 +3,17 @@
 All notable changes to Twitch Game Changer are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [2.0.0] - Unreleased
+## [Unreleased]
+
+### Fixed
+- **Two games running:** the category now follows the game you're actually playing. If you focus another running game for 15 seconds in a row, it switches to it. Focusing OBS, Discord or a browser keeps the current game. Before, the first game kept the category for as long as it was open.
+- **Wrong Twitch categories:** a game is only matched to a category with the same name, or the same name with an edition suffix such as "Definitive Edition" or "GOTY". A different sequel is never a match ("Portal 2" is not "Portal", and "Hades" is not "Hades II"). Anything else uses *Games + Demos*, and those games are looked up again after 3 days. Network errors are no longer cached, and saved categories from 2.0.0 that break these rules are looked up again.
+
+### Security
+- **The updater only accepts the real installer.** It downloads only a release file named exactly `TwitchGameChangerInstaller.exe`, and never falls back to another `.exe`.
+- **Updates are verified before they run.** The installer's SHA-256 is checked against the release's `SHA256SUMS.txt`. If the checksum is missing, broken or different, the file is deleted, nothing runs, and the app points you to the release page. Downloads are HTTPS only, including redirects.
+
+## [2.0.0] - 2026-12-04
 
 A complete rebuild with a new look, much better game detection, an easier and safer Twitch sign-in, and a lighter app.
 
@@ -90,5 +100,6 @@ A complete rebuild with a new look, much better game detection, an easier and sa
 - Twitch device sign-in with automatic token refresh.
 - Library search, platform filter, excluded-games manager, tray icon, start with Windows, and auto-updater.
 
-[2.0.0]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/v1.0.6...v2.0.0
-[1.0.6]: https://github.com/abdullah-alk/Twitch-Game-Changer/releases
+[Unreleased]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.0...HEAD
+[2.0.0]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/1.0.6...2.0.0
+[1.0.6]: https://github.com/abdullah-alk/Twitch-Game-Changer/releases/tag/1.0.6
