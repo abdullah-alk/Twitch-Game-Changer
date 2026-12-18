@@ -418,6 +418,7 @@ _EDITION_SUFFIX = re.compile(
     r"^(?:the )?(?:(?:digital )?(?:definitive|deluxe|complete|enhanced|ultimate|gold|standard|premium|special|"
     r"anniversary|collectors|legendary|launch|game of the year|goty|steam|windows|pc|java|bedrock) edition|"
     r"goty|game of the year|directors cut)$")
+MARKER_MAX = 140  # Twitch's limit for a stream marker description
 FALLBACK_TTL = 3 * 24 * 3600  # look "Games + Demos" games up again after 3 days
 
 
@@ -1436,6 +1437,20 @@ class Twitch:
                 return any(x.get("type", "live") == "live" for x in d["data"])
             return None
 
+    def create_marker(self, description):
+        """Add a stream marker (a bookmark in the VOD). Only works while live and with VODs on;
+        failures are expected and silent. Returns True if Twitch made one."""
+        try:
+            with self.lock:
+                if not self.validate() or not self.user_id:
+                    return False
+                text = description if len(description) <= MARKER_MAX else description[:MARKER_MAX - 1] + "\u2026"
+                st, _ = self._api("POST", "https://api.twitch.tv/helix/streams/markers",
+                                  json_body={"user_id": self.user_id, "description": text})
+                return st == 200
+        except Exception:
+            return False
+
     def current_category(self):
         c = self.get_channel()
         return (c or {}).get("game_name") or None
@@ -1523,8 +1538,11 @@ class CategoryWorker:
                 return "wait_live"  # change nothing until we know you're live
         self.post("live_wait", None)
         self.post("category_busy", game)
+        markers = self.settings().get("markers", True)
+        chan = None
+        if not req["force"] or markers:
+            chan = t.get_channel()  # what's set now: to protect a manual pick, and to see if it really changes
         if not req["force"]:
-            chan = t.get_channel()
             if chan is None:
                 if not t.connected:
                     self.post("category", (False, "Please reconnect Twitch", game))
@@ -1541,6 +1559,10 @@ class CategoryWorker:
                 if self.held is req:
                     self.held = None  # applied: a newer request mustn't count it as unapplied
         self.post("category", (ok, info, game))
+        # VOD marker: only after a real change (never for a no-op, so a retry can't add a second
+        # one). It fails while offline or with VODs off - that's fine and never shown.
+        if ok and markers and chan is not None and chan["game_id"] != t.app_set_id:
+            t.create_marker("Just Chatting" if game is None else f"Now playing: {game}")
         return "done" if ok else "retry"
 
 
@@ -3677,6 +3699,8 @@ class TwitchPage(Page):
                           "Off = keep the last game's category until you start another one.", "back_to_chatting")
         self._setting_row(sec, "Only switch while I'm live",
                           "On = nothing changes on Twitch until you go live. Checked about once a minute.", "live_only")
+        self._setting_row(sec, "Add a VOD marker when the game changes",
+                          "A bookmark like \"Now playing: ELDEN RING\" in your VOD. Only while you're live.", "markers")
         self._setting_row(sec, "Show a notification when a game is detected",
                           "Silent Windows notification while the app is in the tray.", "notifications")
 
@@ -4124,7 +4148,7 @@ class UpdateDialog(Dialog):
 
 # ---------------------------------------------------------------- app
 DEFAULT_SETTINGS = {"detection": True, "back_to_chatting": True, "notifications": True, "tray_hint_shown": False,
-                    "setup_done": False, "view": "list", "live_only": False}
+                    "setup_done": False, "view": "list", "live_only": False, "markers": True}
 
 
 class App:
