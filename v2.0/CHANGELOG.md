@@ -1,0 +1,94 @@
+# Changelog
+
+All notable changes to Twitch Game Changer are listed here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
+
+## [2.0.0] - Unreleased
+
+A complete rebuild with a new look, much better game detection, an easier and safer Twitch sign-in, and a lighter app.
+
+### Added
+- **Get started checklist** on the Library page: *Connect Twitch → Find your games → Turn on detection*. It shows one "do this next" button and disappears once setup is done.
+- **"Now playing" card**, showing the running game, the current Twitch category and when it last changed (for example "Updated 2 min ago").
+- **Game icons** in the list and on the "Now playing" card, taken from each game's own exe.
+- **Grid view with cover banners**, switched on from a list/grid button next to the search box.
+  - Covers come from Steam's local cache first, then Steam's image server, then Twitch box art.
+  - Games without art get a generated cover.
+  - Hovering over a card lifts it and shows its hide button. Running games get a *PLAYING* badge.
+- **New platforms:** EA app and Ubisoft Connect.
+- **Recognition of 50+ popular games by process name.** VALORANT, CS2, League of Legends, Fortnite, Apex Legends and others are detected even if a scan never found them.
+- **Platform filter chips** with a count per platform, and a "+N more" menu when there are many.
+- **Undo** when hiding a game.
+- **Settings:**
+  - "Switch to Just Chatting when I close a game".
+  - "Show a notification when a game is detected". Notifications are silent, so nothing makes a sound on stream.
+- **Single instance:** opening the app again brings up the copy that's already running.
+- **Automatic first scan** on first launch.
+- **Retries:** category changes are retried automatically if you're briefly offline.
+- **Release workflow** (`.github/workflows/release.yml`) that builds the exe and installer on GitHub and publishes them.
+- **Tests** for the scanners and the Twitch logic (`tools/test_scan.py`, `tools/test_twitch.py`).
+
+### Changed
+- **New design:**
+  - Black and gray gradients, with icons from Lucide and Simple Icons instead of emojis.
+  - Animations: the menu highlight slides between pages, pages slide in, list rows fade in, and buttons and switches animate.
+  - A dark Windows title bar, plain-language messages, and sharp text on high-DPI screens.
+- **Detection by install folder:** any game process started from a game's folder counts as that game. Launchers, crash reporters, anti-cheat and installers are ignored. This replaces the hard-coded special cases for Marvel Rivals, VALORANT and Fortnite.
+- **Smarter scanners for every platform:**
+  - **Steam:** reads every library folder, and skips tools, soundtracks, Proton, redistributables and dedicated servers.
+  - **Epic Games:** uses the launch exe from each game's manifest, and skips DLC, Unreal Engine and broken installs.
+  - **GOG:** checks both registry views and skips DLC.
+  - **Riot Games:** reads Riot's own install metadata.
+  - **Battle.net:** reads installed programs, so custom folders work, and names Overwatch "Overwatch 2".
+  - **Xbox:** reads the Xbox app's `.GamingRoot` file and each game's `MicrosoftGame.config` for its real name and exe.
+- **Switching between two running games:** when you close one, the category moves to the other instead of jumping to Just Chatting.
+- **Twitch category lookup:** exact name first (`helix/games`), then the closest match. Results are cached, so each game is looked up only once.
+- **Twitch sign-in:**
+  - "Connect with Twitch" opens twitch.tv with the code already filled in.
+  - A live countdown shows how long the code is valid.
+  - Failures get clear messages (declined, expired, offline, Twitch error) and a "Try again" button.
+  - After connecting, the app switches itself on and sets the category for the game you're playing.
+- **Twitch tokens** are checked with `oauth2/validate` once an hour, and refreshed automatically before they expire.
+- **Build:**
+  - Folder build instead of a single exe, so it starts faster and antivirus tools flag it far less.
+  - The exe now carries version details, read from `APP_VERSION`.
+- **Installer:**
+  - Installs for the current user by default, so there's no admin prompt and silent updates work. "All users" is still available.
+  - Asks before deleting your data when uninstalling.
+  - The output file is named `TwitchGameChangerInstaller.exe`.
+
+### Removed
+- **All third-party packages.** `requests`, `psutil`, `pystray`, `Pillow` and `cryptography` are replaced by the Python standard library, plus Windows APIs through `ctypes`. The download is smaller and the app starts faster.
+- **The full-drive Marvel Rivals scan**, which walked every drive up to six folders deep. Folder detection makes it unnecessary.
+- **Forced `gc.collect()` calls** in the monitor loop.
+
+### Fixed
+- **Update checks** ran every 60 seconds instead of once a day.
+- **Xbox:** games in the default `XboxGames` folder were never found.
+- **Riot:** the scan listed every file in every Riot game folder, which made scans slow.
+- **Closing one of two running games** switched the category to Just Chatting while the other game was still running.
+- **The Twitch sign-in window** was created from a background thread, which could freeze or crash the app.
+- **The installer** force-closed every `python.exe` and `pythonw.exe` on the PC, not just this app.
+- **The tray icon** disappeared when `icon.ico` wasn't next to the exe. It's now bundled, with the exe's own icon as a fallback.
+- **Two copies** of the app could run at the same time and both change the category.
+
+### Security
+- **Twitch's device sign-in.** Your password never touches the app, and no secret key is built into it.
+- **Token checks.** A new sign-in is saved only after Twitch confirms the token was issued to this app with exactly the `channel:manage:broadcast` permission. The hourly check signs you out if that permission is removed.
+- **Encryption.** Tokens are encrypted with Windows DPAPI plus an app-specific secret, replacing the old machine-ID key.
+- **Where tokens go.** They're only ever sent to `id.twitch.tv` and `api.twitch.tv`, and only over HTTPS. Only twitch.tv activation links are opened.
+- **Disconnecting** cancels the token with Twitch.
+
+### Upgrade notes
+- Run the new installer over 1.x. Your game library, hidden games and settings are kept.
+- Your 1.x Twitch sign-in may not carry over, because it was encrypted with the `cryptography` package. If not, the Twitch tab asks you to connect again. It takes about 10 seconds.
+
+## [1.0.6] and earlier
+
+- First releases: Windows app that changes the Twitch category to the running game, and back to *Just Chatting* when it closes.
+- Game scanning for Steam, Epic Games, GOG, Riot Games, Battle.net and Xbox, plus games added by hand.
+- Twitch device sign-in with automatic token refresh.
+- Library search, platform filter, excluded-games manager, tray icon, start with Windows, and auto-updater.
+
+[2.0.0]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/v1.0.6...v2.0.0
+[1.0.6]: https://github.com/abdullah-alk/Twitch-Game-Changer/releases
