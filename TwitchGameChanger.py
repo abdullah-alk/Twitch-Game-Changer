@@ -8,6 +8,7 @@ while it sits in the tray all day.
 """
 import base64
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -48,6 +49,7 @@ GITHUB_REPO = "abdullah-alk/Twitch-Game-Changer"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 INSTALLER_ASSET = "TwitchGameChangerInstaller.exe"  # the only file the updater will ever run
+SUMS_ASSET = "SHA256SUMS.txt"                        # published next to it by the release workflow
 FEEDBACK_URL = "https://www.instagram.com/m84t1/"
 STARTUP_MODE = "--startup" in sys.argv
 INSTANCE_PORT = 47615
@@ -1707,7 +1709,7 @@ def check_for_update(force=False):
         return {"available": False}
     exe = release_asset(d, INSTALLER_ASSET)
     return {"available": True, "version": latest.lstrip("vV"), "notes": d.get("body") or "",
-            "url": exe, "page": d.get("html_url") or RELEASES_URL}
+            "url": exe, "sums": release_asset(d, SUMS_ASSET), "page": d.get("html_url") or RELEASES_URL}
 
 
 def release_asset(release, name):
@@ -1719,21 +1721,87 @@ def release_asset(release, name):
     return None
 
 
-def download_update(url, progress):
+class UpdateError(Exception):
+    """An update problem with a message that can be shown as-is."""
+
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise UpdateError("The download tried to leave HTTPS, so it was stopped.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url(url, timeout):
+    if urllib.parse.urlsplit(url or "").scheme != "https":
+        raise UpdateError("The download tried to leave HTTPS, so it was stopped.")
+    opener = urllib.request.build_opener(_HttpsOnlyRedirect)
+    return opener.open(urllib.request.Request(url, headers={"User-Agent": f"TwitchGameChanger/{APP_VERSION}"}),
+                       timeout=timeout)
+
+
+def parse_sums(text, name):
+    """The SHA-256 listed for `name` in a SHA256SUMS file (lowercase hex), or None."""
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*([0-9A-Fa-f]{64})\s+\*?(.+?)\s*$", line)
+        if m and m.group(2) == name:
+            return m.group(1).lower()
+    return None
+
+
+def download_update(url, sums_url, progress):
+    """Download the installer and check it against the release's SHA256SUMS.txt.
+    Returns its path, or raises UpdateError. A file that fails the check is deleted."""
+    bad_sums = "This release's checksum is missing or broken, so the update can't be verified and wasn't installed."
+    if not url:
+        raise UpdateError("No installer attached to this release - use the release page.")
+    if not sums_url:
+        raise UpdateError(bad_sums)
+    try:
+        with _open_url(sums_url, 20) as r:
+            raw = r.read(65537)
+    except UpdateError:
+        raise
+    except urllib.error.HTTPError as e:
+        raise UpdateError(bad_sums if e.code == 404 else "Download failed. Check your internet and try again.")
+    except Exception:
+        raise UpdateError("Download failed. Check your internet and try again.")
+    expected = parse_sums(raw.decode("utf-8", "replace") if len(raw) <= 65536 else "", INSTALLER_ASSET)
+    if not expected:
+        raise UpdateError(bad_sums)
+
     target = APP_DIR / "TwitchGameChangerInstaller_Update.exe"
-    req = urllib.request.Request(url, headers={"User-Agent": f"TwitchGameChanger/{APP_VERSION}"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(target, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        while True:
-            chunk = r.read(65536)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if total:
-                progress(done / total)
-    return str(target)
+    ok = False
+    try:
+        h = hashlib.sha256()
+        try:
+            with _open_url(url, 60) as r, open(target, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0)
+                done = 0
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    if total:
+                        progress(min(1.0, done / total))
+        except UpdateError:
+            raise
+        except Exception:
+            raise UpdateError("Download failed. Check your internet and try again.")
+        if h.hexdigest() != expected:
+            raise UpdateError("The download doesn't match the release's checksum. "
+                              "It was deleted and not run - get the update from the release page.")
+        ok = True
+        return str(target)
+    finally:
+        if not ok:
+            try:
+                os.remove(target)
+            except OSError:
+                pass
 
 
 # ----------------------------------------------------------------------------
@@ -3683,16 +3751,18 @@ class UpdateDialog(Dialog):
 
         def work():
             try:
-                path = download_update(self.info["url"], progress)
+                path = download_update(self.info["url"], self.info.get("sums"), progress)
                 import subprocess
                 subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
                 self.app.post("call", lambda: (self.status.configure(text="Installing - the app will restart."),
                                                self.app.root.after(1500, self.app.quit)))
-            except Exception:
+            except Exception as e:
+                msg = str(e) if isinstance(e, UpdateError) else "Download failed. Check your internet and try again."
+
                 def fail():
                     self.install.set_loading(False)
                     self.install.set_text("Try again")
-                    self.status.configure(text="Download failed. Check your internet and try again.", fg=C["red"])
+                    self.status.configure(text=msg, fg=C["red"], wraplength=px(500), justify="left")
                 self.app.post("call", fail)
         threading.Thread(target=work, daemon=True).start()
 
