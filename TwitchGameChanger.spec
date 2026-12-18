@@ -46,8 +46,7 @@ a = Analysis(
     excludes=['unittest', 'pydoc', 'doctest', 'test', 'lib2to3', 'sqlite3', 'asyncio',
               'multiprocessing', 'xmlrpc', 'pdb', 'tkinter.tix', 'turtle', 'turtledemo',
               'idlelib', 'distutils', 'setuptools', 'pkg_resources',
-              # optional imports in the code that the Windows build never needs
-              # (Pillow is only a dev fallback; GDI+ is used on Windows):
+              # never needed by the app (cryptography is only tried for old 1.x sign-ins):
               'PIL', 'cryptography', 'cffi', 'numpy'],
     noarchive=False,
     optimize=2,

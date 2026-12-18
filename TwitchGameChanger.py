@@ -1631,7 +1631,6 @@ if IS_WIN:
 
     class _WinImaging:
         """Icon extraction (user32/gdi32) and JPG/PNG scaling (GDI+), all via ctypes."""
-        PNG_ENCODER = None
 
         def __init__(self):
             W = wintypes
@@ -1750,7 +1749,7 @@ if IS_WIN:
 
 
 class Imaging:
-    """Picks the platform backend: Windows APIs, or Pillow if present (dev / other OS)."""
+    """Game art via Windows' own APIs. Elsewhere (tests, other OS) there is simply no art."""
 
     def __init__(self):
         self.win = None
@@ -1768,12 +1767,7 @@ class Imaging:
 
     def fit_png(self, src, dst, w, h):
         try:
-            if self.win:
-                return self.win.fit_png(src, dst, w, h)
-            from PIL import Image, ImageOps  # optional, never required on Windows
-            with Image.open(src) as im:
-                ImageOps.fit(im.convert("RGBA"), (w, h), Image.LANCZOS).save(dst, "PNG")
-            return True
+            return bool(self.win and self.win.fit_png(src, dst, w, h))
         except Exception:
             return False
 
