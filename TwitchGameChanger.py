@@ -965,7 +965,7 @@ class Monitor:
     INTERVAL = 3.0       # seconds between checks
     GRACE = 6.0          # seconds a game must be gone before we call it closed
     FOCUS_SWITCH = 15.0  # seconds another running game must stay focused before we switch to it
-    FLUSH_EVERY = 20     # re-inspect every process once a minute (handles PID reuse)
+    FLUSH_EVERY = 100    # re-inspect every process every 5 minutes (handles PID reuse)
     IGNORE = re.compile(r"^unins|uninstall|crash(report|handler|pad|sender|_?reporter)|bugreport|errorreport|"
                         r"^setup|installer|redist|prereq|dxsetup|launcher|updater|patcher|webhelper|"
                         r"easyanticheat|battleye|^beservice|cefprocess|cefsharp|webview|dotnet", re.I)
@@ -2071,17 +2071,23 @@ class ArtStore:
         size = f"{self.icon_px}" if kind == "icon" else f"{self.cover_w}x{self.cover_h}"
         return ART_DIR / f"{kind}_{key}_{size}_v{self.VERSION}.png"
 
+    MAX_COVERS = 90  # decoded covers kept in memory (a screen shows ~30); others reload from disk
+
     def get(self, kind, game):
         """UI thread: return a PhotoImage, or None (and queue the work)."""
         key = name_key(game.name)
         ik = (kind, key)
         if ik in self.images:
-            return self.images[ik]
+            img = self.images.pop(ik)
+            self.images[ik] = img  # most recently used last
+            return img
         p = self.path(kind, key)
         if p.exists():
             try:
                 img = tk.PhotoImage(file=str(p))
                 self.images[ik] = img
+                if kind == "cover":
+                    self._trim_covers(img)
                 return img
             except tk.TclError:
                 pass
@@ -2095,6 +2101,22 @@ class ArtStore:
                 return None
         self.request(kind, game)
         return None
+
+    def _trim_covers(self, keep):
+        """Forget the least recently used covers beyond MAX_COVERS - never one still on screen."""
+        covers = [k for k, v in self.images.items() if k[0] == "cover" and v is not None]
+        extra = len(covers) - self.MAX_COVERS
+        for k in covers:
+            if extra <= 0:
+                break
+            img = self.images[k]
+            try:
+                in_use = img is keep or bool(int(img.tk.call("image", "inuse", img.name)))
+            except (tk.TclError, ValueError):
+                in_use = True
+            if not in_use:
+                del self.images[k]
+                extra -= 1
 
     def request(self, kind, game):
         key = name_key(game.name)
@@ -2721,11 +2743,14 @@ class Icons:
     def __init__(self):
         self.key = min(("1.0", "1.5", "2.0"), key=lambda k: abs(float(k) - S))
         self.cache = {}
+        # only one scale is ever used on this screen: let the others go
+        self.src = {name: scales.get(self.key) for name, scales in ICONS.items()}
+        ICONS.clear()
 
     def __call__(self, name):
         if name not in self.cache:
             try:
-                self.cache[name] = tk.PhotoImage(data=ICONS[name][self.key], format="png")
+                self.cache[name] = tk.PhotoImage(data=self.src.pop(name), format="png")
             except Exception:
                 self.cache[name] = None
         return self.cache[name]
@@ -3414,18 +3439,25 @@ class Sidebar(tk.Canvas):
                              font=F["small"], tags=("bottom", "upd"))
 
     def _pulse_loop(self):
-        # gentle "live" pulse around the detection dot (~11 fps, paused while hidden)
+        # gentle "live" pulse around the detection dot (~11 fps). It moves one oval instead of
+        # re-creating it, and while the window is hidden or detection is off it checks once a second.
         if self.app.settings["detection"] and self.app.visible and self.winfo_height() > px(200):
             self.pulse = (self.pulse + 0.04) % 1.0
-            self.delete("pulse")
             dy = self.winfo_height() - px(158) + px(52)
             pr = px(4) + px(6) * self.pulse
-            self.create_oval(px(30) - pr, dy - pr, px(30) + pr, dy + pr, outline="",
-                             fill=mix("#1f6f4a", "#1b1b1f", self.pulse), tags=("bottom", "pulse"))
-            self.tag_raise("dot")
-        elif self.find_withtag("pulse"):
+            box = (px(30) - pr, dy - pr, px(30) + pr, dy + pr)
+            item = self.find_withtag("pulse")
+            if item:
+                self.coords(item[0], *box)
+                self.itemconfigure(item[0], fill=mix("#1f6f4a", "#1b1b1f", self.pulse))
+            else:
+                self.create_oval(*box, outline="", fill=mix("#1f6f4a", "#1b1b1f", self.pulse), tags=("bottom", "pulse"))
+                self.tag_raise("dot")
+            self.after(90, self._pulse_loop)
+            return
+        if self.find_withtag("pulse"):
             self.delete("pulse")
-        self.after(90, self._pulse_loop)
+        self.after(1000, self._pulse_loop)
 
     def set_active(self, key):
         if key == self.active:
@@ -4573,7 +4605,7 @@ class App:
         except queue.Empty:
             pass
         if not self.closing:
-            self.root.after(150 if self.visible else 500, self._pump)
+            self.root.after(150 if self.visible else 1000, self._pump)
 
     def _vis(self, e, on):
         if e.widget is self.root:

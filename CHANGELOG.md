@@ -21,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Your own category choice is respected.** When a game closes, or when you alt-tab back to a game that was already running, the app first reads your channel's category. It only changes it if it's still the one the app set. If you picked something else on Twitch, it's left alone. Launching a game still sets its category.
+- **Lighter in the tray:** about 6× less CPU while the window is hidden (0.50% → 0.08% of one core in a 60-game test), and about 9 MB less memory. The sidebar's pulse sleeps while hidden, the event check runs once a second when hidden, the full process re-check runs every 5 minutes instead of every minute, icons keep only your screen's size in memory, and at most 90 covers stay loaded at a time.
+- **Smoother animations:** cards lift and fade on hover, pages and lists ease in like modern apps, and rounded cards no longer show dark slivers in their corners.
 - **The Twitch page scrolls,** so every setting stays reachable in small windows.
 - The `channel:manage:broadcast` permission is now used for the title and tags as well as the category. **No new permission is needed,** and you don't have to reconnect.
 
