@@ -94,13 +94,73 @@ assert [p["game_id"] for p in PATCHES] == ["hd"], PATCHES   # no late "Just Chat
 app = mock.MagicMock()
 app.settings = dict(M.DEFAULT_SETTINGS)
 app.twitch.connected = True
+app.profiles = {}
 M.App.handle(app, "game", ("Hades", None, True))
-app.worker.request.assert_called_with("Hades", force=True)
+app.worker.request.assert_called_with("Hades", force=True, profile=None)
 M.App.handle(app, "game", ("ELDEN RING", "Hades", False))
-app.worker.request.assert_called_with("ELDEN RING", force=False)
+app.worker.request.assert_called_with("ELDEN RING", force=False, profile=None)
 M.App.handle(app, "game", (None, "ELDEN RING", False))
 app.worker.request.assert_called_with(None, force=False)
 app.worker.request.reset_mock(); app.settings["back_to_chatting"] = False
 M.App.handle(app, "game", (None, "ELDEN RING", False))
 app.worker.request.assert_not_called()
 print("MANUAL CATEGORY TESTS PASSED")
+
+# ---- 7. game profiles
+V = M.validate_profile
+assert V("", "") == (None, None)                                   # nothing filled in = no profile
+assert V("  Chill run  ", "") == ({"title": "Chill run"}, None)     # empty tags are left out
+assert V("", "English, #FPS,english , Chill") == ({"tags": ["English", "FPS", "Chill"]}, None)
+assert V("x" * 140, "")[1] is None and "140" in V("x" * 141, "")[1]
+assert "spaces" in V("", "No Backseat")[1]
+assert "letters and numbers" in V("", "no-backseat")[1]
+assert "25" in V("", "a" * 26)[1] and V("", "a" * 25)[1] is None
+assert "10 tags" in V("", ",".join(f"t{i}" for i in range(11)))[1]
+assert V("", "\u0639\u0631\u0628\u064a")[1] is None                         # non-English letters are fine
+
+# only filled-in fields are sent; no profile -> title and tags never touched
+reset(); run("ELDEN RING")
+assert PATCHES[-1] == {"game_id": "er"} and CH["title"] == "old title" and CH["tags"] == ["Old"]
+w.process({"game": "Hades", "force": True, "profile": {"title": "Hades runs", "name": "Hades"}})
+assert PATCHES[-1] == {"game_id": "hd", "title": "Hades runs"} and CH["tags"] == ["Old"]
+w.process({"game": "ELDEN RING", "force": True, "profile": {"tags": ["Souls", "Blind"]}})
+assert PATCHES[-1] == {"game_id": "er", "tags": ["Souls", "Blind"]} and CH["title"] == "Hades runs"
+w.process({"game": "Hades", "force": True, "profile": {"title": "   ", "tags": []}})
+assert PATCHES[-1] == {"game_id": "hd"}                               # blanks are never sent
+# closing the game doesn't restore the old title/tags
+run(None, force=False)
+assert PATCHES[-1] == {"game_id": M.JUST_CHATTING[0]} and CH["title"] == "Hades runs"
+
+# profile goes with a launch only, never with an alt-tab
+app.worker.request.reset_mock()
+app.profiles = {M.name_key("Hades"): {"name": "Hades", "title": "Hades runs"}}
+M.App.handle(app, "game", ("Hades", None, True))
+app.worker.request.assert_called_with("Hades", force=True, profile={"name": "Hades", "title": "Hades runs"})
+M.App.handle(app, "game", ("Hades", "ELDEN RING", False))
+app.worker.request.assert_called_with("Hades", force=False, profile=None)
+
+# profiles are kept in their own file and survive a rescan that rebuilds the game list
+real = mock.MagicMock()
+real.profiles = {}
+real.pages = {"library": mock.MagicMock()}
+M.App.set_profile(real, M.Game("Hades", ["Steam"], ["/g/hades"]), {"title": "Hades runs", "tags": ["Roguelike"]})
+M.App.set_profile(real, M.Game("Celeste", ["Steam"], ["/g/celeste"]), {"title": "gone soon"})
+M.App.set_profile(real, M.Game("Celeste", ["Steam"], ["/g/celeste"]), None)          # Clear profile
+assert set(M.load_profiles()) == {"hades"}
+scan = mock.MagicMock()
+scan.games = [M.Game("Hades", ["Steam"], ["/g/hades"], manual=False), M.Game("Mine", ["Other"], ["/m"], manual=True)]
+scan.profiles = M.load_profiles()
+scan.settings = dict(M.DEFAULT_SETTINGS)
+scan.excluded_keys.return_value = set()
+found = [M.Game("HADES", ["Epic Games"], ["/e/hades"])]             # new objects, even a different spelling
+M.App.finish_scan(scan, found)
+assert [g.name for g in scan.games] == ["HADES", "Mine"]
+assert M.load_profiles() == scan.profiles == {"hades": {"name": "Hades", "title": "Hades runs", "tags": ["Roguelike"]}}
+assert scan.profiles.get(M.name_key(scan.games[0].name))["title"] == "Hades runs"
+# a broken profiles file never breaks the app
+open(M.PROFILES_FILE, "w").write("{not json")
+assert M.load_profiles() == {}
+import json
+json.dump({"version": 1, "profiles": {"x": {"title": "y" * 500}, "ok": {"tags": ["A"]}, "bad": "str"}}, open(M.PROFILES_FILE, "w"))
+assert M.load_profiles() == {"ok": {"name": "ok", "tags": ["A"]}}
+print("PROFILE TESTS PASSED")

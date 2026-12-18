@@ -67,6 +67,7 @@ EXCLUDED_FILE = APP_DIR / "excluded_games.json"
 GAMES_FILE = APP_DIR / "games_cache.json"
 SETTINGS_FILE = APP_DIR / "settings.json"
 CATEGORY_CACHE_FILE = APP_DIR / "category_cache.json"
+PROFILES_FILE = APP_DIR / "game_profiles.json"
 UPDATE_CHECK_FILE = APP_DIR / "last_update_check.json"
 ART_DIR = APP_DIR / "art"
 
@@ -447,6 +448,61 @@ def strip_edition(name):
         if base and _words(base) and category_matches(base, name) and name_key(base) != name_key(name):
             return base
     return clean_name(name)
+
+
+# ----------------------------------------------------------------------------
+# Game profiles: an optional stream title and tags per game. Stored apart from the game
+# list (keyed by name_key), so rescans that rebuild the list never lose them.
+# ----------------------------------------------------------------------------
+TITLE_MAX, TAGS_MAX, TAG_MAX = 140, 10, 25  # Twitch's limits
+
+
+def load_profiles():
+    data = read_json(PROFILES_FILE, {}) or {}
+    raw = data.get("profiles", {}) if isinstance(data, dict) else {}
+    out = {}
+    for k, v in (raw.items() if isinstance(raw, dict) else []):
+        if not isinstance(v, dict):
+            continue
+        prof, err = validate_profile(v.get("title") or "", ", ".join(v.get("tags") or []))
+        if prof and not err:
+            prof["name"] = str(v.get("name") or k)
+            out[k] = prof
+    return out
+
+
+def save_profiles(profiles):
+    write_json(PROFILES_FILE, {"version": 1, "profiles": profiles})
+
+
+def validate_profile(title, tags_text):
+    """Check a profile against Twitch's limits. Returns (profile or None, error message or None).
+    Empty fields are left out of the profile; a profile with nothing in it is None."""
+    title = (title or "").strip()
+    if len(title) > TITLE_MAX:
+        return None, f"The title can be up to {TITLE_MAX} characters (it has {len(title)})."
+    tags, seen = [], set()
+    for raw in re.split(r"[,\n]", tags_text or ""):
+        tag = raw.strip().lstrip("#")
+        if not tag:
+            continue
+        if any(ch.isspace() for ch in tag):
+            return None, f"Tags can't contain spaces: \"{tag}\". Separate tags with commas."
+        if not tag.isalnum():
+            return None, f"Tags can only use letters and numbers: \"{tag}\"."
+        if len(tag) > TAG_MAX:
+            return None, f"Each tag can be up to {TAG_MAX} characters: \"{tag}\"."
+        if tag.lower() not in seen:
+            seen.add(tag.lower())
+            tags.append(tag)
+    if len(tags) > TAGS_MAX:
+        return None, f"Twitch allows up to {TAGS_MAX} tags (you have {len(tags)})."
+    prof = {}
+    if title:
+        prof["title"] = title
+    if tags:
+        prof["tags"] = tags
+    return (prof or None), None
 
 
 # ----------------------------------------------------------------------------
@@ -1335,8 +1391,9 @@ class Twitch:
         url = e.get("art") or ""
         return url.replace("{width}", str(w)).replace("{height}", str(h)) if url else None
 
-    def apply(self, game):
-        """Set the channel category for `game` (None = Just Chatting). Returns (ok, category name or error)."""
+    def apply(self, game, profile=None):
+        """Set the channel category for `game` (None = Just Chatting), plus the profile's title and
+        tags if it has them (empty ones are never sent). Returns (ok, category name or error)."""
         with self.lock:
             if not self.connected:
                 return False, "Twitch isn't connected"
@@ -1345,8 +1402,13 @@ class Twitch:
             cat = JUST_CHATTING if game is None else self.find_category(game)
             if not cat:
                 return False, "Can't reach Twitch"
+            body = {"game_id": cat[0]}
+            if profile and (profile.get("title") or "").strip():
+                body["title"] = profile["title"].strip()
+            if profile and profile.get("tags"):
+                body["tags"] = list(profile["tags"])
             st, _ = self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
-                              json_body={"game_id": cat[0]})
+                              json_body=body)
             if st == 204:
                 self.app_set_id = str(cat[0])
                 return True, cat[1]
@@ -1378,6 +1440,8 @@ class CategoryWorker:
     something else on Twitch yourself, it's left alone."""
     _NONE = object()
     RETRY = 20.0   # seconds between retries
+    # A launch also carries the game's profile (title/tags), so it's applied once per launch,
+    # together with the category - never on an alt-tab.
 
     def __init__(self, twitch, post, start=True):
         self.twitch, self.post = twitch, post
@@ -1387,9 +1451,9 @@ class CategoryWorker:
         if start:
             threading.Thread(target=self._run, daemon=True).start()
 
-    def request(self, game, force=True):
+    def request(self, game, force=True, profile=None):
         with self.cv:
-            self.pending = {"game": game, "force": force}
+            self.pending = {"game": game, "force": force, "profile": profile}
             self.gen += 1
             self.cv.notify()
 
@@ -1428,7 +1492,7 @@ class CategoryWorker:
             if not t.app_set_id or chan["game_id"] != t.app_set_id:
                 self.post("category_kept", (chan["game_name"], game))
                 return "done"
-        ok, info = t.apply(game)
+        ok, info = t.apply(game, req.get("profile"))
         self.post("category", (ok, info, game))
         return "done" if ok else "retry"
 
@@ -2244,6 +2308,13 @@ def gradient_round(cv, x1, y1, x2, y2, r, c1, c2, tags=(), step=1):
         inset = r - math.sqrt(max(0.0, r * r - (r - dy - 0.5) ** 2)) if dy < r else 0
         cv.create_line(x1 + inset, y1 + i + step / 2, x2 - inset, y1 + i + step / 2, width=step,
                        fill=mix(c1, c2, i / max(1, h - 1)), tags=tags)
+
+
+def draw_pencil(cv, cx, cy, tags=(), color="#d4d4d8"):
+    """Small "edit" pencil drawn with canvas shapes (the icon set has none)."""
+    cv.create_line(cx - px(3), cy + px(3), cx + px(5), cy - px(5), fill=color, width=max(2, px(3)), tags=tags)
+    cv.create_polygon(cx - px(6.5), cy + px(6.5), cx - px(5.5), cy + px(2.5), cx - px(2.5), cy + px(5.5),
+                      fill=color, outline="", tags=tags)
 
 
 def mask_corners(cv, x1, y1, x2, y2, r, bg, tags=()):
@@ -3091,6 +3162,9 @@ class LibraryPage(Page):
                 hide = ICON("hide_row_hover")
                 if hide:
                     cv.create_image(bx, by, image=hide, tags=tag)
+                ex = bx - px(34)
+                cv.create_oval(ex - px(15), by - px(15), ex + px(15), by + px(15), fill="#0c0c0e", outline="#3a3a41", tags=tag)
+                draw_pencil(cv, ex, by, tag)
             cv.create_text(x + px(2), top + ch + px(17), text=fit_text(g.name, F["bodyb"], cw - px(4)), anchor="w",
                            fill=C["text"], font=F["bodyb"], tags=tag)
             ix = x + px(2)
@@ -3357,7 +3431,7 @@ class LibraryPage(Page):
             cv.create_text(tx + ts / 2, ty + ts / 2, text=letter, fill=(C["green"] if playing else C["muted"]),
                            font=F["h3"], tags=tag)
         x = tx + ts + px(14)
-        right = px(130) if playing else px(56)
+        right = (px(130) if playing else px(56)) + (px(36) if hover else 0)
         cv.create_text(x, y + h / 2 - px(9), text=fit_text(g.name, F["h3"], w - x - right), anchor="w",
                        fill=C["text"], font=F["h3"], tags=tag)
         # platform chips
@@ -3375,10 +3449,14 @@ class LibraryPage(Page):
                 ix += icon.width() + px(5)
             cv.create_text(ix, cy, text=label, anchor="w", fill=C["muted"], font=F["tiny"], tags=tag)
             cx += cw + px(6)
+        if name_key(g.name) in self.app.profiles:
+            lw = F["tiny"].measure("Profile")
+            round_rect(cv, cx, cy - px(9), cx + lw + px(14), cy + px(9), px(9), fill="#241d33", outline="", tags=tag)
+            cv.create_text(cx + px(7), cy, text="Profile", anchor="w", fill=C["accent_hi"], font=F["tiny"], tags=tag)
         # right side
         if playing:
             pw = px(84)
-            px0 = w - px(56) - pw
+            px0 = w - px(56) - pw - (px(36) if hover else 0)
             round_rect(cv, px0, y + h / 2 - px(12), px0 + pw, y + h / 2 + px(12), px(12), fill=C["green_bg"], outline="", tags=tag)
             cv.create_oval(px0 + px(11), y + h / 2 - px(4), px0 + px(19), y + h / 2 + px(4), fill=C["green"], outline="", tags=tag)
             cv.create_text(px0 + px(26), y + h / 2, text="Playing", anchor="w", fill=C["green"], font=F["smallb"], tags=tag)
@@ -3389,6 +3467,10 @@ class LibraryPage(Page):
             img = ICON("hide_row_hover")
             if img:
                 cv.create_image(bx, y + h / 2, image=img, tags=tag)
+            ex = w - px(66)
+            round_rect(cv, ex - px(16), y + h / 2 - px(16), ex + px(16), y + h / 2 + px(16), px(9),
+                       fill="#26262b", outline="", tags=tag)
+            draw_pencil(cv, ex, y + h / 2, tag)
 
     def render_empty(self, cv, w, h):
         cy = max(px(120), h / 2 - px(40))
@@ -3411,12 +3493,16 @@ class LibraryPage(Page):
             lx, ly = x - c * cell, y
             if lx > cw:
                 return
-            if lx >= cw - px(40) and ly <= px(44):
+            if ly <= px(44) and lx >= cw - px(40):
                 self.app.hide_game(g[c])
+            elif ly <= px(44) and lx >= cw - px(74):
+                self.app.edit_profile(g[c])
             return
         w = self.list._last_w - px(12)
         if x >= w - px(48):
             self.app.hide_game(g)
+        elif x >= w - px(84):
+            self.app.edit_profile(g)
 
     def on_show(self):
         self.draw_card()
@@ -3817,6 +3903,59 @@ class AddGameDialog(Dialog):
         self.destroy()
 
 
+class GameProfileDialog(Dialog):
+    """Optional stream title and tags, applied together with the category when the game launches."""
+
+    def __init__(self, app, game):
+        super().__init__(app, "Game profile", 560, 470)
+        self.game = game
+        prof = app.profiles.get(name_key(game.name)) or {}
+        b = self.body
+        tk.Label(b, text=fit_text(game.name, F["big"], px(500)), font=F["big"], bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(b, text="Set when you launch this game, together with its category. Empty fields "
+                         "are left as they are on Twitch, and nothing is restored when the game closes.",
+                 font=F["small"], bg=C["bg"], fg=C["dim"], justify="left", wraplength=px(500)).pack(anchor="w", pady=(px(4), 0))
+        self.title_e = self.field(b, "Stream title")
+        self.title_e.insert(0, prof.get("title", ""))
+        self.count = tk.Label(b, text="", font=F["tiny"], bg=C["bg"], fg=C["dim"])
+        self.count.pack(anchor="e", pady=(px(4), 0))
+        self.tags_e = self.field(b, "Tags")
+        self.tags_e.insert(0, ", ".join(prof.get("tags", [])))
+        tk.Label(b, text=f"Separate with commas, e.g. English, Chill. Up to {TAGS_MAX} tags, {TAG_MAX} characters "
+                         "each, letters and numbers only.", font=F["tiny"], bg=C["bg"], fg=C["dim"],
+                 justify="left", wraplength=px(500)).pack(anchor="w", pady=(px(6), 0))
+        self.error = tk.Label(b, text="", font=F["small"], bg=C["bg"], fg=C["red"], justify="left", wraplength=px(500))
+        self.error.pack(anchor="w", pady=(px(8), 0))
+        btns = tk.Frame(b, bg=C["bg"])
+        btns.pack(side="bottom", fill="x")
+        Button(btns, "Save", self.submit, style="primary").pack(side="right")
+        Button(btns, "Cancel", self.destroy, style="ghost").pack(side="right", padx=(0, px(8)))
+        clear = Button(btns, "Clear profile", self.clear, style="ghost")
+        clear.pack(side="left")
+        clear.set_enabled(bool(prof))
+        self.title_e.bind("<KeyRelease>", lambda e: self._update_count())
+        for e in (self.title_e, self.tags_e):
+            e.bind("<Return>", lambda ev: self.submit())
+        self._update_count()
+        self.open()
+
+    def _update_count(self):
+        n = len(self.title_e.get().strip())
+        self.count.configure(text=f"{n}/{TITLE_MAX}", fg=C["red"] if n > TITLE_MAX else C["dim"])
+
+    def submit(self):
+        prof, err = validate_profile(self.title_e.get(), self.tags_e.get())
+        if err:
+            self.error.configure(text=err)
+            return
+        self.app.set_profile(self.game, prof)
+        self.destroy()
+
+    def clear(self):
+        self.app.set_profile(self.game, None)
+        self.destroy()
+
+
 class UpdateDialog(Dialog):
     def __init__(self, app, info):
         super().__init__(app, "Update available", 560, 470)
@@ -3893,6 +4032,7 @@ class App:
         loaded = load_games()
         self.first_run = loaded is None
         self.games = [g for g in (loaded or []) if name_key(g.name) not in self.excluded_keys()]
+        self.profiles = load_profiles()   # name_key -> {name, title?, tags?}
         self.twitch = Twitch()
         self.monitor = Monitor(self.post)
         self.worker = CategoryWorker(self.twitch, self.post)
@@ -4012,7 +4152,8 @@ class App:
                 if self.twitch.connected:
                     # a new launch always sets the category; going back to a game that was already
                     # running only does if you haven't picked another category on Twitch yourself
-                    self.worker.request(game, force=launched)
+                    self.worker.request(game, force=launched,
+                                        profile=self.profiles.get(name_key(game)) if launched else None)
             else:
                 if prev:
                     self.toast.show(f"{prev} closed", "info")
@@ -4225,6 +4366,20 @@ class App:
             self.sidebar.draw()
         self.toast.show(f"{game.name} hidden", "info", action=("Undo", undo), ms=5000)
 
+    def edit_profile(self, game):
+        GameProfileDialog(self, game)
+
+    def set_profile(self, game, profile):
+        """Save (or with None, remove) the stream title/tags used when `game` launches."""
+        k = name_key(game.name)
+        if profile:
+            self.profiles[k] = dict(profile, name=game.name)
+        else:
+            self.profiles.pop(k, None)
+        save_profiles(self.profiles)
+        self.pages["library"].list.redraw()
+        self.toast.show(f"Profile saved for {game.name}" if profile else f"Profile cleared for {game.name}", "ok")
+
     def restore_game(self, name):
         self.excluded.discard(name)
         self.save_excluded()
@@ -4289,7 +4444,7 @@ class App:
         if not self.games and not self.scanning:
             self.scan()
         if self.monitor.current:
-            self.worker.request(self.monitor.current)
+            self.worker.request(self.monitor.current, profile=self.profiles.get(name_key(self.monitor.current)))
         if not self.check_setup_done():
             self.toast.show(f"Connected as {self.twitch.login}", "ok")
 
