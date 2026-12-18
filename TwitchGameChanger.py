@@ -917,6 +917,7 @@ class Monitor:
         self._empty_since = None
         self._last_names = None
         self._focus = None       # (other game you're focused on, since when)
+        self._had_turn = set()   # running games that have already been "the" game since they started
 
     @property
     def active(self):
@@ -970,6 +971,7 @@ class Monitor:
         self.running = {}
         self._last_names = None
         self._focus = None
+        self._had_turn = set()
         if self.current is not None:
             self.current = None
 
@@ -1015,6 +1017,7 @@ class Monitor:
             self.running.setdefault(n, now)
         for n in [n for n in self.running if n not in names]:
             del self.running[n]
+        self._had_turn &= set(self.running)  # a game that closed starts fresh next time
 
         if self.running:
             self._empty_since = None
@@ -1033,7 +1036,12 @@ class Monitor:
             self.post("running", sorted(names))
         if target != self.current:
             prev, self.current = self.current, target
-            self.post("game", (target, prev))
+            # "launched": this game wasn't "the" game yet since it started. Only then is its category
+            # (and profile) set no matter what; switching back to a game you already played is not.
+            launched = target is not None and target not in self._had_turn
+            if target is not None:
+                self._had_turn.add(target)
+            self.post("game", (target, prev, launched))
 
     def _pick(self, focused, now):
         """Which running game is "the" game. `focused` is the game whose window has focus
@@ -1073,6 +1081,7 @@ class Twitch:
         self.lock = threading.RLock()
         self.categories = self._load_categories()
         self.lost_login = False
+        self.app_set_id = None   # category ID this app last set on the channel (None = nothing yet)
         if c.get("access_token") and not self.access and not self.refresh_token:
             self.lost_login = True  # v1 token we couldn't read - ask to reconnect
 
@@ -1339,33 +1348,48 @@ class Twitch:
             st, _ = self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
                               json_body={"game_id": cat[0]})
             if st == 204:
+                self.app_set_id = str(cat[0])
                 return True, cat[1]
             return False, f"Twitch said no (error {st})" if st else "Can't reach Twitch"
 
-    def current_category(self):
+    def get_channel(self):
+        """The channel's current {game_id, game_name, title, tags}, or None if it can't be read."""
         with self.lock:
             if not self.validate() or not self.user_id:
                 return None
             st, d = self._api("GET", "https://api.twitch.tv/helix/channels", params={"broadcaster_id": self.user_id})
             if st == 200 and d and d.get("data"):
-                return d["data"][0].get("game_name") or None
+                c = d["data"][0]
+                return {"game_id": str(c.get("game_id") or ""), "game_name": c.get("game_name") or "",
+                        "title": c.get("title") or "", "tags": list(c.get("tags") or [])}
             return None
+
+    def current_category(self):
+        c = self.get_channel()
+        return (c or {}).get("game_name") or None
 
 
 class CategoryWorker:
-    """One background thread that applies the newest wanted category, retrying if offline."""
-    _NONE = object()
+    """One background thread that applies the newest wanted category, retrying if offline.
 
-    def __init__(self, twitch, post):
+    A request is either *forced* (a game was just launched: set its category) or *protected*
+    (switching back to a game that was already running, or a game closed): then the channel's
+    category is read first, and only changed if it's still the one this app set. If you picked
+    something else on Twitch yourself, it's left alone."""
+    _NONE = object()
+    RETRY = 20.0   # seconds between retries
+
+    def __init__(self, twitch, post, start=True):
         self.twitch, self.post = twitch, post
         self.cv = threading.Condition()
         self.pending = self._NONE
         self.gen = 0
-        threading.Thread(target=self._run, daemon=True).start()
+        if start:
+            threading.Thread(target=self._run, daemon=True).start()
 
-    def request(self, game):
+    def request(self, game, force=True):
         with self.cv:
-            self.pending = game
+            self.pending = {"game": game, "force": force}
             self.gen += 1
             self.cv.notify()
 
@@ -1374,16 +1398,39 @@ class CategoryWorker:
             with self.cv:
                 while self.pending is self._NONE:
                     self.cv.wait()
-                game, gen = self.pending, self.gen
+                req, gen = self.pending, self.gen
                 self.pending = self._NONE
-            self.post("category_busy", game)
-            ok, info = self.twitch.apply(game)
-            self.post("category", (ok, info, game))
-            if not ok and self.twitch.connected:
+            try:
+                again = self.process(req) == "retry"
+            except Exception:
+                again = True
+            if again and self.twitch.connected:
                 with self.cv:
-                    self.cv.wait(timeout=20)
-                    if self.pending is self._NONE and self.gen == gen:
-                        self.pending = game
+                    self.cv.wait(timeout=self.RETRY)
+                    if self.pending is self._NONE and self.gen == gen:  # a newer request replaces the retry
+                        self.pending = req
+
+    def process(self, req):
+        """Handle one request. Returns "done" or "retry"."""
+        t, game = self.twitch, req["game"]
+        if not t.connected:
+            self.post("category", (False, "Twitch isn't connected", game))
+            return "done"
+        self.post("category_busy", game)
+        if not req["force"]:
+            chan = t.get_channel()
+            if chan is None:
+                if not t.connected:
+                    self.post("category", (False, "Please reconnect Twitch", game))
+                    return "done"
+                self.post("category", (False, "Can't read your Twitch category - retrying", game))
+                return "retry"  # never change what we can't see
+            if not t.app_set_id or chan["game_id"] != t.app_set_id:
+                self.post("category_kept", (chan["game_name"], game))
+                return "done"
+        ok, info = t.apply(game)
+        self.post("category", (ok, info, game))
+        return "done" if ok else "retry"
 
 
 # ----------------------------------------------------------------------------
@@ -3170,6 +3217,8 @@ class LibraryPage(Page):
             sub, sub_col = "Updating…", C["accent_hi"]
         elif st.get("error"):
             sub, sub_col = st["error"], C["red"]
+        elif st.get("kept"):
+            sub, sub_col = "You picked this on Twitch - left as is", C["dim"]
         else:
             sub = f"Updated {ago(st['at'])}" if st.get("at") else "Will change when a game starts"
             sub_col = C["dim"]
@@ -3953,7 +4002,7 @@ class App:
     def handle(self, kind, p):
         lib = self.pages["library"]
         if kind == "game":
-            game, prev = p
+            game, prev, launched = p
             if game:
                 lib.flash_card()
                 self.toast.show(f"{game} detected", "game")
@@ -3961,12 +4010,14 @@ class App:
                     extra = " - updating your Twitch category" if self.twitch.connected else ""
                     self.tray.notify(f"{game} detected", f"Now playing {game}{extra}.")
                 if self.twitch.connected:
-                    self.worker.request(game)
+                    # a new launch always sets the category; going back to a game that was already
+                    # running only does if you haven't picked another category on Twitch yourself
+                    self.worker.request(game, force=launched)
             else:
                 if prev:
                     self.toast.show(f"{prev} closed", "info")
                 if self.twitch.connected and self.settings["back_to_chatting"]:
-                    self.worker.request(None)
+                    self.worker.request(None, force=False)
             if self.tray_ok:
                 self.tray.set_tooltip(f"{APP_NAME} - " + (f"Playing {game}" if game else "No game running"))
             lib.draw_card()
@@ -3986,6 +4037,12 @@ class App:
                 self.category_status = dict(self.category_status, busy=False, error=info)
                 if not self.twitch.connected:
                     self.toast.show("Twitch sign-in expired - please reconnect", "warn")
+            lib.draw_card()
+            if self.page == "twitch":
+                self.pages["twitch"].draw()
+        elif kind == "category_kept":
+            name, game = p
+            self.category_status = {"name": name or self.category_status.get("name"), "at": time.time(), "kept": True}
             lib.draw_card()
             if self.page == "twitch":
                 self.pages["twitch"].draw()

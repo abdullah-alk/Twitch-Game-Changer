@@ -47,6 +47,7 @@ assert tick() is None
 # one game: used immediately, even while OBS has focus
 start(ELDEN)
 assert tick() == "Elden Ring"
+assert events[-1] == ("game", ("Elden Ring", None, True))      # launched
 
 # a second game starts but you stay in OBS: keep the current game
 start(HADES)
@@ -59,7 +60,7 @@ assert tick() == "Elden Ring"          # focus starts counting here (t0)
 for _ in range(4):
     assert tick() == "Elden Ring"      # t0+3 .. t0+12
 assert tick() == "Hades"               # t0+15
-assert events[-1] == ("game", ("Hades", "Elden Ring"))
+assert events[-1] == ("game", ("Hades", "Elden Ring", True))  # Hades' first turn counts as its launch
 
 # brief alt-tab back to Elden Ring resets the clock ("in a row")
 FG["pid"] = ELDEN
@@ -74,6 +75,7 @@ FG["pid"] = ELDEN
 for _ in range(5):                     # t1 .. t1+12
     assert tick() == "Hades"
 assert tick() == "Elden Ring"          # t1+15
+assert events[-1] == ("game", ("Elden Ring", "Hades", False))  # alt-tab back: not a launch
 
 # a non-game window for a long time never switches
 FG["pid"] = OBS
@@ -86,6 +88,7 @@ assert tick() == "Elden Ring"
 FG["pid"] = HADES
 close(ELDEN)
 assert tick() == "Hades", mon.current
+assert events[-1] == ("game", ("Hades", "Elden Ring", False))  # was already running
 
 # ...otherwise the newest one
 start(ELDEN)          # newest now
@@ -93,12 +96,13 @@ assert tick() == "Hades"
 FG["pid"] = OBS
 close(HADES)
 assert tick() == "Elden Ring", mon.current   # Elden Ring started after Celeste
+assert events[-1] == ("game", ("Elden Ring", "Hades", True))   # restarted since its last turn: a new launch
 
 # last game closes: grace period, then nothing
 close(ELDEN); close(CELESTE)
 assert tick(3) == "Elden Ring"
 assert tick(6) is None
-assert events[-1] == ("game", (None, "Elden Ring"))
+assert events[-1] == ("game", (None, "Elden Ring", False))
 
 # ---- Minecraft: Java Edition (javaw.exe / java.exe, recognised by its window title)
 events.clear(); FG["pid"] = OBS
