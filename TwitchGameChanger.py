@@ -2625,6 +2625,17 @@ def ease_in_out(t):
     return 4 * t * t * t if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
 
 
+def ease_out_expo(t):
+    """Fast start, long soft landing - the curve most modern apps use for things entering."""
+    return 1.0 if t >= 1 else 1 - 2 ** (-10 * t)
+
+
+def ease_out_back(t, s=1.25):
+    """A small spring-like overshoot, then settle (iOS / Linear style)."""
+    t -= 1
+    return 1 + (s + 1) * t ** 3 + s * t ** 2
+
+
 def round_rect(cv, x1, y1, x2, y2, r, **kw):
     r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
     pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r, x2, y2 - r,
@@ -2636,9 +2647,10 @@ def round_rect(cv, x1, y1, x2, y2, r, **kw):
 def gradient_round(cv, x1, y1, x2, y2, r, c1, c2, tags=(), step=1):
     """Rounded rectangle filled with a vertical gradient (drawn as thin lines)."""
     h = int(y2 - y1)
+    q = max(0.5, min(r, (x2 - x1) / 2, h / 2) / 2)  # round_rect's corner curve spans r/2 (see mask_corners)
     for i in range(0, h, step):
-        dy = min(i, h - 1 - i)
-        inset = r - math.sqrt(max(0.0, r * r - (r - dy - 0.5) ** 2)) if dy < r else 0
+        dy = min(i, h - 1 - i) + 0.5
+        inset = q * (1 - math.sqrt(dy / q)) ** 2 if dy < q else 0
         cv.create_line(x1 + inset, y1 + i + step / 2, x2 - inset, y1 + i + step / 2, width=step,
                        fill=mix(c1, c2, i / max(1, h - 1)), tags=tags)
 
@@ -2659,12 +2671,15 @@ def draw_play(cv, cx, cy, size, tags=(), color="#d4d4d8"):
 
 def mask_corners(cv, x1, y1, x2, y2, r, bg, tags=()):
     """Round an image's corners by painting the background colour over them."""
+    # round_rect's corners are Tk splines, not circles: a quadratic curve spanning r/2 on each side
+    # (measured). Follow that exact curve so the mask meets the border with no sliver.
+    h = r / 2
     for cx, cy, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
         pts = [cx, cy]
         for k in range(9):
-            a = math.pi / 2 * k / 8
-            pts += [cx + sx * (r - r * math.cos(a)), cy + sy * (r - r * math.sin(a))]
-        cv.create_polygon(pts, fill=bg, outline=bg, tags=tags)
+            t = k / 8
+            pts += [cx + sx * h * (1 - t) ** 2, cy + sy * h * t * t]
+        cv.create_polygon(pts, fill=bg, outline="", tags=tags)
 
 
 class Anim:
@@ -2686,7 +2701,7 @@ class Anim:
                 self.jobs.pop(key, None)
                 return
             if t < 1:
-                self.jobs[key] = self.w.after(15, step)
+                self.jobs[key] = self.w.after(16, step)
             else:
                 self.jobs.pop(key, None)
                 if done:
@@ -2900,7 +2915,7 @@ class Toggle(tk.Canvas):
             self.pos = start + (end - start) * t
             self._draw()
         if animate:
-            self.anim.run("knob", 180, step, ease=ease_in_out)
+            self.anim.run("knob", 220, step, ease=ease_out_expo)
         else:
             step(1)
 
@@ -2971,6 +2986,9 @@ class ListView(tk.Canvas):
         self.drawn = set()
         self.hover = None
         self.hover_col = None
+        self.hl, self.hl_to = {}, {}   # hover level 0..1 per (row, col), eased towards hl_to
+        self._hl_job = None
+        self._hl_t = 0.0
         self.anim = Anim(self)
         self._target = 0
         self._scrolling = False
@@ -2993,8 +3011,42 @@ class ListView(tk.Canvas):
             self.unbind_all("<Button-4>")
             self.unbind_all("<Button-5>")
 
+    def level(self, i, col=None):
+        """How hovered row `i` (card `col` in a grid) is right now, 0..1 - for smooth hover effects."""
+        return self.hl.get((i, col), 0.0)
+
+    def _hover_to(self, key, target):
+        if self.hl.get(key, 0.0) != target or key in self.hl_to:
+            self.hl_to[key] = target
+            if not self._hl_job:
+                self._hl_t = time.perf_counter()
+                self._hl_job = self.after(16, self._hover_step)
+
+    def _hover_step(self):
+        """Ease every changing hover level towards its target (~120 ms, frame-rate independent)."""
+        now = time.perf_counter()
+        a = 1 - math.exp(-(now - self._hl_t) / 0.045)
+        self._hl_t = now
+        rows = set()
+        for key, to in list(self.hl_to.items()):
+            cur = self.hl.get(key, 0.0)
+            cur = to if abs(to - cur) < 0.02 else cur + (to - cur) * a
+            if cur == to:
+                del self.hl_to[key]
+            if cur == 0.0:
+                self.hl.pop(key, None)
+            else:
+                self.hl[key] = cur
+            rows.add(key[0])
+        for i in rows:
+            self.redraw_row(i)
+        self.tag_raise("sb")
+        self._hl_job = self.after(16, self._hover_step) if self.hl_to else None
+
     def set_rows(self, items, animate=True):
         self.items = items
+        self.hl.clear()
+        self.hl_to.clear()
         self.hover = self.hover_col = None
         self._target = 0
         self.yview_moveto(0)
@@ -3059,7 +3111,7 @@ class ListView(tk.Canvas):
             el = t * (260 + 22 * len(visible))
             for k, i in enumerate(visible):
                 lt = max(0.0, min(1.0, (el - k * 22) / 260))
-                want = off * (1 - ease_out(lt))
+                want = off * (1 - ease_out_expo(lt))
                 d = want - state[i]
                 if d:
                     self.move(f"r{i}", 0, d)
@@ -3101,6 +3153,10 @@ class ListView(tk.Canvas):
         if i == self.hover and col == self.hover_col:
             return
         old = self.hover
+        if old is not None:
+            self._hover_to((old, self.hover_col), 0.0)
+        if i is not None:
+            self._hover_to((i, col), 1.0)
         self.hover, self.hover_col = i, col
         if old is not None and old != i:
             self.redraw_row(old)
@@ -3221,7 +3277,7 @@ class Toast:
 
         def step(t):
             cv.place(relx=1.0, rely=1.0, x=-px(22), y=-px(22) + px(30) * (1 - t), anchor="se")
-        self.anim.run("toast", 320, step)
+        self.anim.run("toast", 420, step, ease=lambda t: ease_out_back(t, 1.1))
         self.job = self.root.after(ms, self.hide)
 
     def hide(self, now=False):
@@ -3238,7 +3294,7 @@ class Toast:
 
         def step(t):
             cv.place(relx=1.0, rely=1.0, x=-px(22), y=-px(22) + px(60) * t, anchor="se")
-        self.anim.run("toast_out", 220, step, done=cv.destroy, ease=lambda t: t * t)
+        self.anim.run("toast_out", 180, step, done=cv.destroy, ease=lambda t: t * t * t)
 
 
 # ---------------------------------------------------------------- sidebar
@@ -3381,7 +3437,7 @@ class Sidebar(tk.Canvas):
         def step(t):
             self.ind_y = start + (end - start) * t
             self._draw_nav()
-        self.anim.run("ind", 240, step, ease=ease_in_out)
+        self.anim.run("ind", 340, step, ease=ease_out_back)
 
     def animate_toggle(self, on):
         start, end = self.knob, (1.0 if on else 0.0)
@@ -3389,7 +3445,7 @@ class Sidebar(tk.Canvas):
         def step(t):
             self.knob = start + (end - start) * t
             self._draw_bottom()
-        self.anim.run("knob", 200, step, ease=ease_in_out)
+        self.anim.run("knob", 240, step, ease=ease_out_expo)
 
     def _nav_at(self, x, y):
         for i in range(len(self.NAV)):
@@ -3532,15 +3588,16 @@ class LibraryPage(Page):
         cell = self.grid_cell
         for c, g in enumerate(games):
             hov = hover and self.list.hover_col == c
+            lift = self.list.level(i, c)
             x = c * cell
-            top = y + px(4) - (px(4) if hov else 0)
+            top = y + px(4) - px(4) * lift
             img = self.app.art.get("cover", g)
             if img:
                 cv.create_image(x, top, image=img, anchor="nw", tags=tag)
                 mask_corners(cv, x, top, x + cw, top + ch, px(12), C["bg"], tag)
             else:
                 self._fallback_cover(cv, g, x, top, cw, ch, tag)
-            round_rect(cv, x, top, x + cw, top + ch, px(12), fill="", outline=("#7a7a84" if hov else "#26262b"), tags=tag)
+            round_rect(cv, x, top, x + cw, top + ch, px(12), fill="", outline=mix("#26262b", "#7a7a84", lift), tags=tag)
             if g.name in self.app.running_names:
                 pw = F["tiny"].measure("PLAYING") + px(26)
                 round_rect(cv, x + px(8), top + px(8), x + px(8) + pw, top + px(30), px(11), fill="#0f2a1e", outline="#1f6f4a", tags=tag)
@@ -3579,6 +3636,7 @@ class LibraryPage(Page):
         """A tidy generated cover for games without art."""
         a, b = self.COVER_TONES[zlib.crc32(g.name.encode()) % len(self.COVER_TONES)]
         gradient_round(cv, x, top, x + cw, top + ch, px(12), a, b, tags=tag, step=max(2, px(3)))
+        mask_corners(cv, x, top, x + cw, top + ch, px(12), C["bg"], tag)  # same clean corners as real covers
         letter = next((ch_ for ch_ in g.name if ch_.isalnum()), "?").upper()
         cv.create_text(x + cw / 2, top + ch / 2 - px(18), text=letter, fill="#62626b", font=F["code"], tags=tag)
         name = g.name if len(g.name) <= 38 else g.name[:36].rstrip() + "…"
@@ -3814,8 +3872,9 @@ class LibraryPage(Page):
         tag = f"r{i}"
         h = cv.row_h - px(8)
         playing = g.name in self.app.running_names
-        fill = C["hover"] if hover else C["card"]
-        round_rect(cv, 0, y, w, y + h, px(12), fill=fill, outline=("#2e2e34" if hover else fill), tags=tag)
+        t = self.list.level(i)
+        fill = mix(C["card"], C["hover"], t)
+        round_rect(cv, 0, y, w, y + h, px(12), fill=fill, outline=mix(fill, "#2e2e34", t), tags=tag)
         # monogram tile
         ts = px(36)
         tx, ty = px(14), y + (h - ts) / 2
@@ -3872,7 +3931,7 @@ class LibraryPage(Page):
                 lx = w - px(102)
                 round_rect(cv, lx - px(16), y + h / 2 - px(16), lx + px(16), y + h / 2 + px(16), px(9),
                            fill="#ececee", outline="", tags=tag)
-                draw_play(cv, lx, y + h / 2, px(11), tag, color="#0c0c0e")
+                draw_play(cv, lx, y + h / 2, px(12), tag, color="#0c0c0e")
 
     def render_empty(self, cv, w, h):
         cy = max(px(120), h / 2 - px(40))
@@ -4047,12 +4106,14 @@ class TwitchPage(Page):
         img = ICON(icon)
         if img:
             cv.create_image(x + img.width() / 2, y, image=img)
-        cv.create_text(x + px(26), y, text=text, anchor="w", fill=color or C["muted"], font=F["small"])
+        cv.create_text(x + px(26), y, text=fit_text(text, F["small"], self.card.winfo_width() - x - px(50)), anchor="w",
+                       fill=color or C["muted"], font=F["small"])
 
     def _draw_intro(self, cv, w):
         tx = px(68)
         cv.create_text(tx, px(32), text="Connect your Twitch account", anchor="w", fill=C["text"], font=F["h2"])
-        cv.create_text(tx, px(56), text="Takes about 10 seconds. You approve it on twitch.tv - this app never sees your password.",
+        cv.create_text(tx, px(56), text=fit_text("Takes about 10 seconds. You approve it on twitch.tv - this app never "
+                                                 "sees your password.", F["body"], w - tx - px(24)),
                        anchor="w", fill=C["muted"], font=F["body"])
         self._bullet(cv, tx, px(96), "shield", "One permission only: “Manage your broadcast” - for your category, title and tags.")
         self._bullet(cv, tx, px(124), "lock", "Sign-in happens in your browser. No password or secret key is stored in this app.")
@@ -4668,7 +4729,7 @@ class App:
         if animate:
             def step(t):
                 pg.place(x=px(26) * (1 - t), y=0, relwidth=1, relheight=1)
-            self.page_anim.run("page", 220, step)
+            self.page_anim.run("page", 300, step, ease=ease_out_expo)
         else:
             pg.place(x=0, y=0, relwidth=1, relheight=1)
 
