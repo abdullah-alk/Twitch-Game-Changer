@@ -3,7 +3,7 @@
 All notable changes to Twitch Game Changer are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.1]
 
 ### Added
 - **Minecraft: Java Edition** is detected. It runs as `javaw.exe` or `java.exe`, so the app checks the title of that process's game window ("Minecraft 1.21", "Minecraft* 1.20.1"…), even when the window appears long after the process starts. Launchers, the server window and other Java programs are ignored.
