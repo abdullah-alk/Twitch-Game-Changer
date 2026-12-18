@@ -4446,10 +4446,10 @@ class App:
         found = [g for g in found if name_key(g.name) not in hidden]  # hidden while the scan ran
         before = {name_key(g.name) for g in self.games}
         keys = {name_key(g.name) for g in found}
-        for g in self.games:
-            # keep games you added yourself. The quiet hourly scan also never removes a game (an
-            # unplugged drive shouldn't empty your library): that only happens when you click Scan.
-            if (g.manual or auto) and name_key(g.name) not in keys and name_key(g.name) not in hidden:
+        if auto and not keys and any(not g.manual for g in self.games):
+            return  # the hourly scan found nothing at all: a failed scan, not an empty PC - keep the list
+        for g in self.games:  # keep games you added yourself
+            if g.manual and name_key(g.name) not in keys and name_key(g.name) not in hidden:
                 found.append(g)
         found.sort(key=lambda g: g.name.lower())
         if auto:

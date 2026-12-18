@@ -1,4 +1,4 @@
-"""Hourly quiet rescan: only when no game runs, low priority, silent, and it never removes games.
+"""Hourly quiet rescan: the same scan as the button, but only when no game runs, at low priority, silently.
 The app is a mock - no window, no real scan."""
 import os, sys, tempfile, time, threading
 from unittest import mock
@@ -83,13 +83,15 @@ app.pages["library"].apply_filter.assert_called_with(animate=False)
 app.toast.show.assert_called_once_with("Found 1 new game", "ok")
 assert not app.pages["library"].scan_btn.set_loading.called
 
-# a game the quiet scan can't see (unplugged drive): kept. A manual Scan still removes it.
+# the hourly scan is the same scan as the button: uninstalled games go, games you added stay
+for mode in ("auto", "manual"):
+    app = fake_app([celeste, hades, mine]); app.scanning = mode
+    M.App.finish_scan(app, [G("Celeste", "/g/c")])
+    assert [g.name for g in app.games] == ["Celeste", "My Game"], mode
+# ...except a scan that found nothing at all, which is a failed scan: the hourly one keeps the list
 app = fake_app([celeste, hades, mine]); app.scanning = "auto"
-M.App.finish_scan(app, [G("Celeste", "/g/c")])
-assert [g.name for g in app.games] == ["Celeste", "Hades", "My Game"] and not app.toast.show.called
-app = fake_app([celeste, hades, mine]); app.scanning = "manual"
-M.App.finish_scan(app, [G("Celeste", "/g/c")])
-assert [g.name for g in app.games] == ["Celeste", "My Game"]
+M.App.finish_scan(app, [])
+assert [g.name for g in app.games] == ["Celeste", "Hades", "My Game"] and app.scanning is None
 
 # a game you hid while the scan was running doesn't come back
 app = fake_app([celeste], hidden=["Hades"]); app.scanning = "auto"
