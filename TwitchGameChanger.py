@@ -1426,6 +1426,16 @@ class Twitch:
                         "title": c.get("title") or "", "tags": list(c.get("tags") or [])}
             return None
 
+    def is_live(self):
+        """True/False from Twitch's Get Streams, or None if it can't be checked right now."""
+        with self.lock:
+            if not self.validate() or not self.user_id:
+                return None
+            st, d = self._api("GET", "https://api.twitch.tv/helix/streams", params={"user_id": self.user_id})
+            if st == 200 and d is not None and isinstance(d.get("data"), list):
+                return any(x.get("type", "live") == "live" for x in d["data"])
+            return None
+
     def current_category(self):
         c = self.get_channel()
         return (c or {}).get("game_name") or None
@@ -1437,24 +1447,47 @@ class CategoryWorker:
     A request is either *forced* (a game was just launched: set its category) or *protected*
     (switching back to a game that was already running, or a game closed): then the channel's
     category is read first, and only changed if it's still the one this app set. If you picked
-    something else on Twitch yourself, it's left alone."""
-    _NONE = object()
-    RETRY = 20.0   # seconds between retries
-    # A launch also carries the game's profile (title/tags), so it's applied once per launch,
-    # together with the category - never on an alt-tab.
+    something else on Twitch yourself, it's left alone.
 
-    def __init__(self, twitch, post, start=True):
+    A launch also carries the game's profile (title/tags), so it's applied once per launch,
+    together with the category - never on an alt-tab.
+
+    With "Only switch while I'm live" on, nothing is changed on Twitch until Get Streams says
+    you're live; the request waits and live status is checked about once a minute."""
+    _NONE = object()
+    RETRY = 20.0       # seconds between retries
+    LIVE_POLL = 60.0   # seconds between "are you live yet?" checks
+
+    def __init__(self, twitch, post, settings=None, start=True):
         self.twitch, self.post = twitch, post
+        self.settings = settings or (lambda: {})
         self.cv = threading.Condition()
         self.pending = self._NONE
+        self.held = None          # request being handled or waiting to be tried again
+        self.unapplied = {}       # game -> profile: launches replaced before they could be applied
         self.gen = 0
         if start:
             threading.Thread(target=self._run, daemon=True).start()
 
     def request(self, game, force=True, profile=None):
         with self.cv:
+            prev = self.pending if self.pending is not self._NONE else self.held
+            if prev and prev["force"] and prev["game"] is not None:
+                self.unapplied[prev["game"]] = prev.get("profile")
+            if game is None:
+                self.unapplied.clear()  # every game closed: those launches are over
+            elif force:
+                self.unapplied.pop(game, None)
+            elif game in self.unapplied:
+                # its launch never reached Twitch (e.g. you weren't live yet): it still counts as one
+                force, profile = True, self.unapplied.pop(game)
             self.pending = {"game": game, "force": force, "profile": profile}
             self.gen += 1
+            self.cv.notify()
+
+    def wake(self):
+        """Settings changed: try a waiting request again now."""
+        with self.cv:
             self.cv.notify()
 
     def _run(self):
@@ -1464,22 +1497,31 @@ class CategoryWorker:
                     self.cv.wait()
                 req, gen = self.pending, self.gen
                 self.pending = self._NONE
+                self.held = req
             try:
-                again = self.process(req) == "retry"
+                res = self.process(req)
             except Exception:
-                again = True
-            if again and self.twitch.connected:
-                with self.cv:
-                    self.cv.wait(timeout=self.RETRY)
+                res = "retry"
+            with self.cv:
+                if res != "done" and self.twitch.connected:
+                    self.cv.wait(timeout=self.LIVE_POLL if res == "wait_live" else self.RETRY)
                     if self.pending is self._NONE and self.gen == gen:  # a newer request replaces the retry
                         self.pending = req
+                if self.held is req:
+                    self.held = None
 
     def process(self, req):
-        """Handle one request. Returns "done" or "retry"."""
+        """Handle one request. Returns "done", "retry" or "wait_live"."""
         t, game = self.twitch, req["game"]
         if not t.connected:
             self.post("category", (False, "Twitch isn't connected", game))
             return "done"
+        if self.settings().get("live_only"):
+            live = t.is_live()
+            if live is not True:
+                self.post("live_wait", "offline" if live is False else "unknown")
+                return "wait_live"  # change nothing until we know you're live
+        self.post("live_wait", None)
         self.post("category_busy", game)
         if not req["force"]:
             chan = t.get_channel()
@@ -1493,6 +1535,11 @@ class CategoryWorker:
                 self.post("category_kept", (chan["game_name"], game))
                 return "done"
         ok, info = t.apply(game, req.get("profile"))
+        if ok:
+            with self.cv:
+                self.unapplied.pop(game, None)
+                if self.held is req:
+                    self.held = None  # applied: a newer request mustn't count it as unapplied
         self.post("category", (ok, info, game))
         return "done" if ok else "retry"
 
@@ -2801,6 +2848,56 @@ class ListView(tk.Canvas):
         self._scrollbar()
 
 
+class ScrollArea(tk.Frame):
+    """A vertically scrolling area (mouse wheel + a thin scrollbar) for pages taller than the window."""
+
+    def __init__(self, parent):
+        super().__init__(parent, bg=parent["bg"])
+        self.cv = tk.Canvas(self, bg=parent["bg"], highlightthickness=0, bd=0, yscrollincrement=px(24))
+        self.bar = tk.Canvas(self, width=px(8), bg=parent["bg"], highlightthickness=0, bd=0)
+        self.bar.pack(side="right", fill="y", padx=(0, px(6)))
+        self.cv.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.cv, bg=parent["bg"])
+        self.win = self.cv.create_window(0, 0, window=self.inner, anchor="nw")
+        self.tag = f"ScrollArea{id(self)}"
+        self.inner.bind("<Configure>", lambda e: self._update())
+        self.cv.bind("<Configure>", lambda e: (self.cv.itemconfigure(self.win, width=e.width), self._update()))
+        self.bind_class(self.tag, "<MouseWheel>", lambda e: self._wheel(e.delta))
+        self.bind_class(self.tag, "<Button-4>", lambda e: self._wheel(120))
+        self.bind_class(self.tag, "<Button-5>", lambda e: self._wheel(-120))
+        self.tag_tree()
+
+    def tag_tree(self, w=None):
+        """Let the mouse wheel scroll from anywhere inside (call again after adding widgets)."""
+        w = w or self
+        if self.tag not in w.bindtags():
+            w.bindtags((self.tag,) + w.bindtags())
+        for c in w.winfo_children():
+            self.tag_tree(c)
+
+    def _update(self):
+        h = self.inner.winfo_reqheight()
+        self.cv.configure(scrollregion=(0, 0, self.cv.winfo_width(), h))
+        if h <= self.cv.winfo_height():
+            self.cv.yview_moveto(0)
+        self._draw_bar()
+
+    def _wheel(self, delta):
+        if self.inner.winfo_reqheight() > self.cv.winfo_height():
+            self.cv.yview_scroll(-1 if delta > 0 else 1, "units")
+            self._draw_bar()
+        return "break"
+
+    def _draw_bar(self):
+        b = self.bar
+        b.delete("all")
+        top, bot = self.cv.yview()
+        if bot - top >= 0.999:
+            return
+        h = b.winfo_height()
+        round_rect(b, px(2), h * top, px(6), max(h * top + px(20), h * bot), px(2), fill="#3a3a41", outline="")
+
+
 class Toast:
     def __init__(self, root):
         self.root = root
@@ -3287,6 +3384,9 @@ class LibraryPage(Page):
         cat_text = st.get("name") or "Unknown"
         if not app.twitch.connected:
             cat_text, sub, sub_col = "Not connected", "Open the Twitch tab to connect", C["amber"]
+        elif app.live_wait and app.settings.get("live_only"):
+            sub = "Waiting for you to go live" if app.live_wait == "offline" else "Can't check if you're live - retrying"
+            sub_col = C["amber"]
         elif st.get("busy"):
             sub, sub_col = "Updating…", C["accent_hi"]
         elif st.get("error"):
@@ -3556,33 +3656,39 @@ class HiddenPage(Page):
 class TwitchPage(Page):
     def __init__(self, parent, app):
         super().__init__(parent, app, "Twitch", "Connect once - the app keeps you signed in and refreshes it safely.")
-        self.card = tk.Canvas(self, height=px(210), bg=C["bg"], highlightthickness=0)
-        self.card.pack(fill="x", padx=px(32))
+        self.body = ScrollArea(self)   # the settings no longer fit small windows
+        self.body.pack(fill="both", expand=True)
+        body = self.body.inner
+        self.card = tk.Canvas(body, height=px(210), bg=C["bg"], highlightthickness=0)
+        self.card.pack(fill="x", padx=(px(32), px(18)))
         self.card.bind("<Configure>", lambda e: self.draw())
         self.error = None        # reason the last sign-in attempt failed
-        self.btns = tk.Frame(self, bg=C["bg"])
-        self.btns.pack(fill="x", padx=px(32), pady=(px(14), px(8)))
+        self.btns = tk.Frame(body, bg=C["bg"])
+        self.btns.pack(fill="x", padx=(px(32), px(18)), pady=(px(14), px(8)))
         self.spin = 0
         self.device = None       # device-flow data while signing in
         self.cancel = None
         self.anim = Anim(self)
 
-        sec = tk.Frame(self, bg=C["bg"])
-        sec.pack(fill="x", padx=px(32), pady=(px(18), 0))
+        sec = tk.Frame(body, bg=C["bg"])
+        sec.pack(fill="x", padx=(px(32), px(18)), pady=(px(18), 0))
         tk.Label(sec, text="BEHAVIOUR", font=F["tiny"], bg=C["bg"], fg=C["faint"]).pack(anchor="w", pady=(0, px(8)))
         self._setting_row(sec, "Switch to Just Chatting when I close a game",
                           "Off = keep the last game's category until you start another one.", "back_to_chatting")
+        self._setting_row(sec, "Only switch while I'm live",
+                          "On = nothing changes on Twitch until you go live. Checked about once a minute.", "live_only")
         self._setting_row(sec, "Show a notification when a game is detected",
                           "Silent Windows notification while the app is in the tray.", "notifications")
 
-        about = tk.Frame(self, bg=C["bg"])
-        about.pack(fill="x", padx=px(32), pady=(px(22), 0))
+        about = tk.Frame(body, bg=C["bg"])
+        about.pack(fill="x", padx=(px(32), px(18)), pady=(px(22), px(24)))
         tk.Label(about, text="ABOUT", font=F["tiny"], bg=C["bg"], fg=C["faint"]).pack(anchor="w", pady=(0, px(8)))
         row = tk.Frame(about, bg=C["bg"])
         row.pack(fill="x")
         tk.Label(row, text=f"{APP_NAME} {APP_VERSION}", font=F["body"], bg=C["bg"], fg=C["muted"]).pack(side="left")
         Button(row, "Send feedback", lambda: webbrowser.open(FEEDBACK_URL), style="ghost", height=32).pack(side="right")
         Button(row, "Check for updates", app.on_update_click, height=32).pack(side="right", padx=(0, px(8)))
+        self.body.tag_tree()
 
     def _setting_row(self, parent, title, sub, key):
         row = tk.Frame(parent, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
@@ -3629,6 +3735,7 @@ class TwitchPage(Page):
             self._draw_connected(cv, w)
         else:
             self._draw_intro(cv, w)
+        self.body.tag_tree(self.btns)
 
     def _bullet(self, cv, x, y, icon, text, color=None):
         img = ICON(icon)
@@ -4017,7 +4124,7 @@ class UpdateDialog(Dialog):
 
 # ---------------------------------------------------------------- app
 DEFAULT_SETTINGS = {"detection": True, "back_to_chatting": True, "notifications": True, "tray_hint_shown": False,
-                    "setup_done": False, "view": "list"}
+                    "setup_done": False, "view": "list", "live_only": False}
 
 
 class App:
@@ -4035,7 +4142,8 @@ class App:
         self.profiles = load_profiles()   # name_key -> {name, title?, tags?}
         self.twitch = Twitch()
         self.monitor = Monitor(self.post)
-        self.worker = CategoryWorker(self.twitch, self.post)
+        self.worker = CategoryWorker(self.twitch, self.post, settings=lambda: self.settings)
+        self.live_wait = None    # "offline"/"unknown" while a change waits for you to go live
         self.running_names = set()
         self.category_status = {}
         self.update_info = None
@@ -4181,6 +4289,9 @@ class App:
             lib.draw_card()
             if self.page == "twitch":
                 self.pages["twitch"].draw()
+        elif kind == "live_wait":
+            self.live_wait = p if self.settings.get("live_only") else None
+            lib.draw_card()
         elif kind == "category_kept":
             name, game = p
             self.category_status = {"name": name or self.category_status.get("name"), "at": time.time(), "kept": True}
@@ -4391,6 +4502,11 @@ class App:
     def set_setting(self, key, value):
         self.settings[key] = value
         write_json(SETTINGS_FILE, self.settings)
+        if key == "live_only":
+            if not value:
+                self.live_wait = None
+                self.pages["library"].draw_card()
+            self.worker.wake()  # a change that was waiting goes out now (or waits, if turned on)
 
     def set_detection(self, on, quiet=False):
         self.set_setting("detection", on)

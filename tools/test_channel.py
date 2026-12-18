@@ -10,6 +10,7 @@ CATS = {"ELDEN RING": "er", "Hades": "hd", "Art": "art", "Minecraft": "mc"}
 CH = {}
 API = {"read_fail": False, "patch_fail": False}
 PATCHES = []
+STREAM = {"live": False, "fail": False, "calls": 0}
 
 
 def reset(game_id="509658", name="Just Chatting"):
@@ -25,6 +26,12 @@ def fake_http(method, url, params=None, data=None, json_body=None, headers=None,
         return 200, {"data": [{"id": CATS[n], "name": n}] if n in CATS else []}
     if path.endswith("/helix/search/categories"):
         return 200, {"data": []}
+    if path.endswith("/helix/streams") and method == "GET":
+        STREAM["calls"] += 1
+        assert params == {"user_id": "42"}
+        if STREAM["fail"]:
+            return 0, None
+        return 200, {"data": [{"type": "live", "user_id": "42"}] if STREAM["live"] else []}
     if path.endswith("/helix/channels") and method == "GET":
         return (0, None) if API["read_fail"] else (200, {"data": [dict(CH)]})
     if path.endswith("/helix/channels") and method == "PATCH":
@@ -43,7 +50,8 @@ M.http = fake_http
 t = M.Twitch()
 t.access, t.refresh_token, t.user_id, t.validated_at = "acc", "ref", "42", time.time()
 posts = []
-w = M.CategoryWorker(t, lambda kind, p=None: posts.append((kind, p)), start=False)
+SET = {"live_only": False}
+w = M.CategoryWorker(t, lambda kind, p=None: posts.append((kind, p)), settings=lambda: SET, start=False)
 
 
 def run(game, force=True):
@@ -164,3 +172,66 @@ import json
 json.dump({"version": 1, "profiles": {"x": {"title": "y" * 500}, "ok": {"tags": ["A"]}, "bad": "str"}}, open(M.PROFILES_FILE, "w"))
 assert M.load_profiles() == {"ok": {"name": "ok", "tags": ["A"]}}
 print("PROFILE TESTS PASSED")
+
+# ---- 8. only switch while I'm live
+reset(); STREAM.update(live=False, fail=False, calls=0)
+assert run("ELDEN RING") == "done" and STREAM["calls"] == 0          # setting OFF: works as before, no live checks
+SET["live_only"] = True; PATCHES.clear()
+assert run("Hades") == "wait_live" and PATCHES == [] and ("live_wait", "offline") in posts
+assert run(None, force=False) == "wait_live" and PATCHES == []      # closing a game changes nothing either
+STREAM["fail"] = True
+assert run("Hades") == "wait_live" and PATCHES == [] and ("live_wait", "unknown") in posts   # unknown = change nothing
+STREAM.update(fail=False, live=True)
+assert w.process({"game": "Hades", "force": True, "profile": {"title": "live!"}}) == "done"
+assert PATCHES == [{"game_id": "hd", "title": "live!"}] and ("live_wait", None) in posts
+
+# going live with a game already running: applied (with its profile) on the next check
+reset(); STREAM.update(live=False, calls=0)
+lw_posts = []
+lw = M.CategoryWorker(t, lambda k, p=None: lw_posts.append((k, p)), settings=lambda: SET)
+lw.LIVE_POLL = 0.3
+lw.request("ELDEN RING", force=True, profile={"tags": ["Souls"]})
+time.sleep(1.0)
+assert PATCHES == [] and 2 <= STREAM["calls"] <= 5, STREAM               # polls, roughly every LIVE_POLL
+STREAM["live"] = True
+time.sleep(0.6)
+assert PATCHES == [{"game_id": "er", "tags": ["Souls"]}], PATCHES
+n = STREAM["calls"]; time.sleep(0.7)
+assert STREAM["calls"] == n                                            # nothing waiting -> no more polling
+
+# launches that waited while offline aren't lost when you alt-tab between games
+reset(); STREAM.update(live=False); t.app_set_id = None
+lw.request("ELDEN RING", force=True, profile={"title": "souls"})
+time.sleep(0.1)
+lw.request("Hades", force=True)
+time.sleep(0.1)
+lw.request("ELDEN RING", force=False)        # alt-tab back: still its first real launch
+STREAM["live"] = True
+time.sleep(0.6)
+assert PATCHES == [{"game_id": "er", "title": "souls"}], PATCHES
+lw.request("Hades", force=False)             # Hades' launch never went out either -> set now
+time.sleep(0.3)
+assert PATCHES[-1] == {"game_id": "hd"}, PATCHES
+lw.request("ELDEN RING", force=False)        # a real alt-tab now: protected, profile not re-applied
+time.sleep(0.3)
+assert PATCHES[-1] == {"game_id": "er"}, PATCHES
+
+# turning the setting off releases a waiting change right away
+reset(); STREAM.update(live=False)
+lw.LIVE_POLL = 30
+lw.request("Hades", force=True)
+time.sleep(0.3)
+assert PATCHES == []
+SET["live_only"] = False; lw.wake()
+time.sleep(0.3)
+assert PATCHES == [{"game_id": "hd"}], PATCHES
+print("LIVE-ONLY TESTS PASSED")
+
+# the setting is OFF by default, and changing it wakes up a waiting change
+assert M.DEFAULT_SETTINGS["live_only"] is False
+app.worker.wake.reset_mock()
+with mock.patch.object(M, "write_json"):
+    M.App.set_setting(app, "live_only", False)
+app.worker.wake.assert_called_once()
+assert app.live_wait is None
+print("LIVE-ONLY SETTING TESTS PASSED")
