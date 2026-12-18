@@ -44,7 +44,7 @@ if IS_WIN:
 # App constants
 # ----------------------------------------------------------------------------
 APP_NAME = "Twitch Game Changer"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 GITHUB_REPO = "abdullah-alk/Twitch-Game-Changer"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
