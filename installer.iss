@@ -1,7 +1,7 @@
 ; --- Twitch Game Changer installer (Inno Setup 6, free: https://jrsoftware.org/isinfo.php) ---
 ;
 ; Build the app first:   pyinstaller TwitchGameChanger.spec
-; Then compile this file in Inno Setup (or:  iscc installer.iss  /  iscc /DMyAppVersion=2.0.1 installer.iss)
+; Then compile this file in Inno Setup (or:  iscc installer.iss). The version is read from APP_VERSION.
 ;
 ; - Installs for the current user by default: no admin / UAC prompt, and silent
 ;   auto-updates just work. People can still pick "all users" on the first page.
@@ -9,8 +9,26 @@
 ; - Only ever closes Twitch Game Changer itself - never other programs.
 
 #define MyAppName "Twitch Game Changer"
+; The version comes from APP_VERSION in TwitchGameChanger.py, so a local build can never carry a
+; stale number. The release workflow passes /DMyAppVersion=... itself, which skips this.
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define MyAppVersion ""
+  #define VerFile
+  #define VerLine
+  #sub ReadVersionLine
+    #define VerLine = FileRead(VerFile)
+    #if Pos('APP_VERSION = "', VerLine) == 1
+      #define MyAppVersion = Copy(VerLine, 16, Pos('"', Copy(VerLine, 16)) - 1)
+    #endif
+  #endsub
+  #for {VerFile = FileOpen(AddBackslash(SourcePath) + "TwitchGameChanger.py"); \
+        VerFile && !FileEof(VerFile) && MyAppVersion == ""; ""} ReadVersionLine
+  #if VerFile
+    #expr FileClose(VerFile)
+  #endif
+  #if MyAppVersion == ""
+    #error Couldn't read APP_VERSION from TwitchGameChanger.py
+  #endif
 #endif
 #define MyAppPublisher "M84T1"
 #define MyAppURL "https://github.com/abdullah-alk/Twitch-Game-Changer"

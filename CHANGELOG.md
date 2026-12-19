@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-19
+
 ### Added
 - **Play button:** hover over a game in the list or grid and click play to start it. Games start through their own launcher, so sign-in, DRM and updates still work: Steam, Epic Games, the Riot Client, Battle.net, Ubisoft Connect and Xbox (PC Game Pass). Everything else starts from its own exe. Only launcher links and exes inside the game's folders are ever run.
 - **Better covers and icons:**
@@ -16,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Lighter in the tray:** about 6× less CPU while the window is hidden (0.50% → 0.08% of one core in a 60-game test), and about 9 MB less memory. The sidebar's pulse sleeps while hidden, the event check runs once a second when hidden, the full process re-check runs every 5 minutes instead of every minute, icons keep only your screen's size in memory, and at most 90 covers stay loaded at a time.
 - **Smoother animations:** cards lift and fade on hover, pages and lists ease in like modern apps, and rounded cards no longer show dark slivers in their corners.
+
+- **Building the installer yourself** now takes the version from `APP_VERSION` automatically, instead of a separate number in `installer.iss` that could go stale.
 
 ### Removed
 - **VOD markers** and the *"Add a VOD marker when the game changes"* setting.
@@ -134,7 +138,8 @@ A complete rebuild with a new look, much better game detection, an easier and sa
 - Twitch device sign-in with automatic token refresh.
 - Library search, platform filter, excluded-games manager, tray icon, start with Windows, and auto-updater.
 
-[Unreleased]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.1...HEAD
+[Unreleased]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/v2.0.2...HEAD
+[2.0.2]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.1...v2.0.2
 [2.0.1]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.0...2.0.1
 [2.0.0]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/1.0.6...2.0.0
 [1.0.6]: https://github.com/abdullah-alk/Twitch-Game-Changer/releases/tag/1.0.6
