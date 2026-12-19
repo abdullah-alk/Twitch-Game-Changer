@@ -3,15 +3,9 @@
 All notable changes to Twitch Game Changer are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
-## 2.0.1
+## [Unreleased]
 
 ### Added
-- **Minecraft: Java Edition** is detected. It runs as `javaw.exe` or `java.exe`, so the app checks the title of that process's game window ("Minecraft 1.21", "Minecraft* 1.20.1"…), even when the window appears long after the process starts. Launchers, the server window and other Java programs are ignored.
-- **Game profiles:** an optional stream title and tags per game. Hover over a game (list or grid) and click the pencil.
-  - Applied with the category each time you launch that game. Empty fields are never sent, and games without a profile never touch your title or tags.
-  - Nothing is restored when the game closes. Twitch's limits are checked in the dialog: a 140-character title, and up to 10 tags of 25 letters or numbers each.
-  - Saved in `game_profiles.json`, so a rescan never loses them.
-- **"Only switch while I'm live"** setting, off by default. When it's on, nothing changes on Twitch until you're live, which is checked about once a minute. Going live with a game already running applies its category and profile within about a minute. The *Now playing* card says "Waiting for you to go live".
 - **Play button:** hover over a game in the list or grid and click play to start it. Games start through their own launcher, so sign-in, DRM and updates still work: Steam, Epic Games, the Riot Client, Battle.net, Ubisoft Connect and Xbox (PC Game Pass). Everything else starts from its own exe. Only launcher links and exes inside the game's folders are ever run.
 - **Better covers and icons:**
   - Covers use your own custom Steam artwork first, then Steam's newer cache layout. Games from Epic, GOG, Xbox and others that are also on Steam get their cover from the Steam store, matched by exact name, so it's never a different game's cover.
@@ -20,14 +14,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Hourly game scan:** newly installed games are found automatically. The scan runs once an hour, only when no game is running (otherwise it tries again 10 minutes later). It runs at Windows background priority, so it never competes with your game or OBS. It's the same scan as the **Scan for games** button (new games are added and uninstalled ones removed), just silent: you only get a toast when it finds something new.
 
 ### Changed
-- **Your own category choice is respected.** When a game closes, or when you alt-tab back to a game that was already running, the app first reads your channel's category. It only changes it if it's still the one the app set. If you picked something else on Twitch, it's left alone. Launching a game still sets its category.
 - **Lighter in the tray:** about 6× less CPU while the window is hidden (0.50% → 0.08% of one core in a 60-game test), and about 9 MB less memory. The sidebar's pulse sleeps while hidden, the event check runs once a second when hidden, the full process re-check runs every 5 minutes instead of every minute, icons keep only your screen's size in memory, and at most 90 covers stay loaded at a time.
 - **Smoother animations:** cards lift and fade on hover, pages and lists ease in like modern apps, and rounded cards no longer show dark slivers in their corners.
-- **The Twitch page scrolls,** so every setting stays reachable in small windows.
-- The `channel:manage:broadcast` permission is now used for the title and tags as well as the category. **No new permission is needed,** and you don't have to reconnect.
+
+### Removed
+- **VOD markers** and the *"Add a VOD marker when the game changes"* setting.
 
 ### Fixed
 - **Overwatch:** Blizzard renamed Overwatch 2 to *Overwatch* in February 2026. The app now shows it as Overwatch and finds its Twitch category and cover whether Twitch or Steam list it as "Overwatch" or "Overwatch 2". Your library entry, hidden-games entry and game profile move to the new name by themselves. Renamed games are a short list in the code, so future renames are a one-line fix.
+
+## [2.0.1] - 2026-12-18
+
+### Added
+- **Minecraft: Java Edition** is detected. It runs as `javaw.exe` or `java.exe`, so the app checks the title of that process's game window ("Minecraft 1.21", "Minecraft* 1.20.1"…), even when the window appears long after the process starts. Launchers, the server window and other Java programs are ignored.
+- **Game profiles:** an optional stream title and tags per game. Hover over a game (list or grid) and click the pencil.
+  - Applied with the category each time you launch that game. Empty fields are never sent, and games without a profile never touch your title or tags.
+  - Nothing is restored when the game closes. Twitch's limits are checked in the dialog: a 140-character title, and up to 10 tags of 25 letters or numbers each.
+  - Saved in `game_profiles.json`, so a rescan never loses them.
+- **"Only switch while I'm live"** setting, off by default. When it's on, nothing changes on Twitch until you're live, which is checked about once a minute. Going live with a game already running applies its category and profile within about a minute. The *Now playing* card says "Waiting for you to go live".
+- **VOD markers:** after the category changes, a stream marker such as "Now playing: Elden Ring" is added so the moment is easy to find in your VOD. On by default (*"Add a VOD marker when the game changes"*). There's no marker when nothing really changed, and a failed marker (offline, VODs off) is silent.
+
+### Changed
+- **Your own category choice is respected.** When a game closes, or when you alt-tab back to a game that was already running, the app first reads your channel's category. It only changes it if it's still the one the app set. If you picked something else on Twitch, it's left alone. Launching a game still sets its category.
+- **The Twitch page scrolls,** so every setting stays reachable in small windows.
+- The `channel:manage:broadcast` permission is now used for the title, tags and stream markers as well as the category. **No new permission is needed,** and you don't have to reconnect.
+
+### Fixed
 - **Two games running:** the category now follows the game you're actually playing. If you focus another running game for 15 seconds in a row, it switches to it. Focusing OBS, Discord or a browser keeps the current game. Before, the first game kept the category for as long as it was open.
 - **Wrong Twitch categories:** a game is only matched to a category with the same name, or the same name with an edition suffix such as "Definitive Edition" or "GOTY". A different sequel is never a match ("Portal 2" is not "Portal", and "Hades" is not "Hades II"). Anything else uses *Games + Demos*, and those games are looked up again after 3 days. Network errors are no longer cached, and saved categories from 2.0.0 that break these rules are looked up again.
 
@@ -122,6 +134,7 @@ A complete rebuild with a new look, much better game detection, an easier and sa
 - Twitch device sign-in with automatic token refresh.
 - Library search, platform filter, excluded-games manager, tray icon, start with Windows, and auto-updater.
 
-[Unreleased]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.0...HEAD
+[Unreleased]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.1...HEAD
+[2.0.1]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.0...2.0.1
 [2.0.0]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/1.0.6...2.0.0
 [1.0.6]: https://github.com/abdullah-alk/Twitch-Game-Changer/releases/tag/1.0.6
