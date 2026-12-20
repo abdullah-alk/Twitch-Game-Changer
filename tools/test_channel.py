@@ -2,7 +2,7 @@
 A fake Twitch API that remembers the channel - no real network calls."""
 import os, sys, tempfile, threading, time
 from unittest import mock
-os.environ["HOME"] = tempfile.mkdtemp()
+os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import TwitchGameChanger as M
 
@@ -38,6 +38,9 @@ def fake_http(method, url, params=None, data=None, json_body=None, headers=None,
         if API["patch_fail"]:
             return 0, None
         PATCHES.append(dict(json_body))
+        if "game_id" not in json_body:          # a title-only change
+            CH.update(title=json_body["title"])
+            return 204, None
         CH["game_id"] = json_body["game_id"]
         CH["game_name"] = next((k for k, v in CATS.items() if v == json_body["game_id"]),
                                "Just Chatting" if json_body["game_id"] == M.JUST_CHATTING[0] else "?")
@@ -108,10 +111,10 @@ app.worker.request.assert_called_with("Hades", force=True, profile=None)
 M.App.handle(app, "game", ("ELDEN RING", "Hades", False))
 app.worker.request.assert_called_with("ELDEN RING", force=False, profile=None)
 M.App.handle(app, "game", (None, "ELDEN RING", False))
-app.worker.request.assert_called_with(None, force=False)
+app.worker.request.assert_called_with(None, force=False, category=True)
 app.worker.request.reset_mock(); app.settings["back_to_chatting"] = False
 M.App.handle(app, "game", (None, "ELDEN RING", False))
-app.worker.request.assert_not_called()
+app.worker.request.assert_called_with(None, force=False, category=False)  # only the title can come back
 print("MANUAL CATEGORY TESTS PASSED")
 
 # ---- 7. game profiles
@@ -132,12 +135,12 @@ assert PATCHES[-1] == {"game_id": "er"} and CH["title"] == "old title" and CH["t
 w.process({"game": "Hades", "force": True, "profile": {"title": "Hades runs", "name": "Hades"}})
 assert PATCHES[-1] == {"game_id": "hd", "title": "Hades runs"} and CH["tags"] == ["Old"]
 w.process({"game": "ELDEN RING", "force": True, "profile": {"tags": ["Souls", "Blind"]}})
-assert PATCHES[-1] == {"game_id": "er", "tags": ["Souls", "Blind"]} and CH["title"] == "Hades runs"
+assert PATCHES[-1] == {"game_id": "er", "tags": ["Souls", "Blind"]} and CH["title"] == "old title"  # no profile title: yours is back
 w.process({"game": "Hades", "force": True, "profile": {"title": "   ", "tags": []}})
 assert PATCHES[-1] == {"game_id": "hd"}                               # blanks are never sent
-# closing the game doesn't restore the old title/tags
+# closing the game leaves tags alone (titles: tools/test_title.py)
 run(None, force=False)
-assert PATCHES[-1] == {"game_id": M.JUST_CHATTING[0]} and CH["title"] == "Hades runs"
+assert PATCHES[-1] == {"game_id": M.JUST_CHATTING[0]} and CH["tags"] == ["Souls", "Blind"]
 
 # profile goes with a launch only, never with an alt-tab
 app.worker.request.reset_mock()

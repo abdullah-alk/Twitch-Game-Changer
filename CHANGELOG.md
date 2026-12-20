@@ -5,9 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [2.0.2] - 2026-12-19
+## [2.0.2] - 2026-12-20
 
 ### Added
+- **A new interface,** rebuilt from scratch with three tabs:
+  - **Live:** what's on air, your chat, stream activity and the switches you use mid-stream.
+  - **Games:** covers or a list, with search, a platform filter and hidden games. Clicking a game opens its panel (profile, play, hide) on the right.
+  - **Settings:** your Twitch account, stream tools, behaviour and updates.
+
+  It's still plain Windows UI with no web engine, so it uses about 24 MB of memory with the window open or in the tray.
+- **Twitch chat (optional),** with Twitch, 7TV and BetterTTV emotes and chat badges (broadcaster, moderator, VIP, verified, and your channel's sub and bits badges).
+  - The chat box sits on the **Live** tab. **Open** (or clicking the chat) adds a **Chat** tab with the full chat. Close it with the × on the tab.
+  - Animated 7TV and BetterTTV emotes play, decoded by the app itself, so they cost little memory. Up to 40 play at a time; the rest show still. *Animated emotes* turns them off.
+  - Chat is read anonymously, like a logged-out viewer, so it needs no extra permission. Messages deleted by moderators disappear here too, and only the last 300 lines are kept.
+- **Stream activity (optional):** new followers, subs, gifted subs, raids and cheers, listed on the **Live** tab next to the chat.
+  - New followers need one extra permission, *Read your followers* (`moderator:read:followers`). If you signed in before 2.0.2, the feed shows an **Allow** button: approve once on twitch.tv. Everything else works without it.
+  - Raids also send a notification.
+- **Viewer count (optional)** on the **Live** tab, checked once a minute.
+- **Each stream tool is only loaded while it's on:** with chat, activity and viewers all off, nothing connects and no memory is used for them. With chat on in a busy channel the app uses about 40–65 MB.
+- **Your stream title comes back after a game.** When a game's profile changes your title, the title you had before is saved first. When the game closes, it's put back.
+  - Example: your title is "Good morning", Overwatch's profile sets "Road to Top 500", and closing Overwatch brings back "Good morning".
+  - Starting a game without a profile title brings it back too. Two profile games in a row still go back to your first title.
+  - If you change the title yourself during the game, your change stays.
+  - The saved title survives an app restart (`title_before_game.json`), and it's never overwritten if Twitch can't be read first.
+  - This also works with *Back to Just Chatting* off: then only the title comes back, not the category.
+- **Fixed title when a game closes (optional):** type it in *Title when a game closes* on the **Live** tab and press **Save**. Every game close then sets that title. Leave it empty to go back to your title from before the game.
+- **Send a test notification** button in Settings.
 - **Play button:** hover over a game in the list or grid and click play to start it. Games start through their own launcher, so sign-in, DRM and updates still work: Steam, Epic Games, the Riot Client, Battle.net, Ubisoft Connect and Xbox (PC Game Pass). Everything else starts from its own exe. Only launcher links and exes inside the game's folders are ever run.
 - **Better covers and icons:**
   - Covers use your own custom Steam artwork first, then Steam's newer cache layout. Games from Epic, GOG, Xbox and others that are also on Steam get their cover from the Steam store, matched by exact name, so it's never a different game's cover.
@@ -16,8 +39,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Hourly game scan:** newly installed games are found automatically. The scan runs once an hour, only when no game is running (otherwise it tries again 10 minutes later). It runs at Windows background priority, so it never competes with your game or OBS. It's the same scan as the **Scan for games** button (new games are added and uninstalled ones removed), just silent: you only get a toast when it finds something new.
 
 ### Changed
-- **Lighter in the tray:** about 6× less CPU while the window is hidden (0.50% → 0.08% of one core in a 60-game test), and about 9 MB less memory. The sidebar's pulse sleeps while hidden, the event check runs once a second when hidden, the full process re-check runs every 5 minutes instead of every minute, icons keep only your screen's size in memory, and at most 90 covers stay loaded at a time.
-- **Smoother animations:** cards lift and fade on hover, pages and lists ease in like modern apps, and rounded cards no longer show dark slivers in their corners.
+- **Lighter in the tray:** about 6× less CPU while the window is hidden (0.50% → 0.08% of one core in a 60-game test), and about 9 MB less memory. The event check runs once a second when hidden, the full process re-check runs every 5 minutes instead of every minute, icons keep only your screen's size in memory, and at most 90 covers stay loaded at a time.
+- **Notifications** now show whenever the window isn't in front, not only when it's hidden in the tray. They're still silent. Failed category changes now notify too.
+- **Smoother animations:** panels slide in and hover states fade, without stutter.
+- **The Live tab's layout:** chat and stream activity sit side by side for quick access, with *While streaming* below them. The *This session* list is gone.
 
 - **Building the installer yourself** now takes the version from `APP_VERSION` automatically, instead of a separate number in `installer.iss` that could go stale.
 
@@ -25,6 +50,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **VOD markers** and the *"Add a VOD marker when the game changes"* setting.
 
 ### Fixed
+- **Hiding a game and bringing it back** no longer leaves the Games tab stuck on an empty *Hidden* view. The game reappears right away.
+- **Missing covers and icons:** art saved at an older size is made again once, instead of showing an empty tile.
 - **Overwatch:** Blizzard renamed Overwatch 2 to *Overwatch* in February 2026. The app now shows it as Overwatch and finds its Twitch category and cover whether Twitch or Steam list it as "Overwatch" or "Overwatch 2". Your library entry, hidden-games entry and game profile move to the new name by themselves. Renamed games are a short list in the code, so future renames are a one-line fix.
 
 ## [2.0.1] - 2026-12-18

@@ -2,7 +2,7 @@
 The app is a mock - no window, no real scan."""
 import os, sys, tempfile, time, threading
 from unittest import mock
-os.environ["HOME"] = tempfile.mkdtemp()
+os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import TwitchGameChanger as M
 
@@ -79,9 +79,9 @@ app = fake_app([celeste, mine]); app.scanning = "auto"
 M.App.finish_scan(app, [G("Celeste", "/g/c"), G("Hades", "/g/h")])
 assert [g.name for g in app.games] == ["Celeste", "Hades", "My Game"] and saved[-1] == ["Celeste", "Hades", "My Game"]
 app.monitor.set_games.assert_called_once()
-app.pages["library"].apply_filter.assert_called_with(animate=False)
+app.refresh.assert_called()                                         # the page gets the new list
 app.toast.show.assert_called_once_with("Found 1 new game", "ok")
-assert not app.pages["library"].scan_btn.set_loading.called
+assert not app._scan_busy_ui.called                                 # never shows "Scanning…"
 
 # the hourly scan is the same scan as the button: uninstalled games go, games you added stay
 for mode in ("auto", "manual"):

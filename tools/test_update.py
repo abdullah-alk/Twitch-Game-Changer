@@ -1,7 +1,7 @@
 """Updater tests: only the real installer is offered, and it's verified before it runs.
 A fake GitHub API and fake downloads - no real network calls."""
 import os, sys, tempfile
-os.environ["HOME"] = tempfile.mkdtemp()
+os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import TwitchGameChanger as M
 

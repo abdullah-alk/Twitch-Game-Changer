@@ -1,9 +1,8 @@
 # Twitch Game Changer
 
-**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.** It can also set a stream title and tags per game.
+**[Vibe Coded but the idea is kinda mine] Your Twitch category switches by itself when you start a game, and goes back to "Just Chatting" when you stop.** It can also set a stream title and tags per game, and show your chat and stream activity.
 No more "you're still in Just Chatting" messages in chat.
 
-![Library](images/library.png)
 
 Twitch Game Changer is a small Windows app that sits in your tray:
 
@@ -22,7 +21,9 @@ It's built to run all day while you stream, using almost no CPU or memory.
 - **Automatic category switching.** Start a game and your category changes. Close it and you go back to *Just Chatting* (you can turn that off).
   - **Two games open?** It follows the one you're playing: switch to the other game and keep it in focus for 15 seconds. Clicking over to OBS, Discord or your browser never changes it.
   - **Changed your category by hand?** It stays. When a game closes, or you go back to a game that was already running, the app only switches if the category is still the one it set. Launching a game always sets that game's category.
-- **Game profiles (optional):** give a game its own stream title and tags. They're applied together with the category when you launch that game. Empty fields are never touched, and nothing is restored when the game closes.
+- **Game profiles (optional):** give a game its own stream title and tags. They're applied together with the category when you launch that game. Empty fields are never touched.
+  - When the game closes, your title from before is put back (unless you changed it yourself meanwhile).
+  - Or set a fixed title for every game close, on the **Live** tab.
 - **Only switch while I'm live (optional):** nothing changes on Twitch until you go live. Go live with a game already running and its category is set within about a minute.
 - **Finds your games on every major launcher:** Steam, Epic Games, GOG, Battle.net, Riot Games, Xbox (PC Game Pass), EA app and Ubisoft Connect.
   - Games in custom install folders are found too.
@@ -38,15 +39,19 @@ It's built to run all day while you stream, using almost no CPU or memory.
   - Only the same name counts, or the same name with an edition suffix like "Deluxe Edition" or "GOTY".
   - A different sequel never counts: *Portal 2* is never set as *Portal*.
   - Games Twitch doesn't list use *Games + Demos*, and are checked again after 3 days.
+- **Stream tools (each optional, and only loaded while it's on):**
+  - **Twitch chat** on the Live tab, with Twitch, 7TV and BetterTTV emotes (animated too) and chat badges. **Open** gives it a full tab.
+  - **Stream activity:** new followers, subs, gifted subs, raids and cheers.
+  - **Viewer count.**
 - **Your library, your way:**
   - Switch between a **list with game icons** and a **grid with cover banners**.
   - Search, filter by platform, and hide games with one click (with **Undo**).
 - **Easy and safe Twitch sign-in.** See [Privacy & safety](#privacy--safety).
 - **Made for streaming:**
-  - Notifications are silent, so nothing goes "ding" on stream.
+  - Notifications are silent, so nothing goes "ding" on stream, and only show when the app's window isn't in front.
   - The app can start with Windows and lives in the tray.
   - It updates itself when a new version is out, and checks the installer's SHA-256 checksum before running it.
-- **Lightweight:** no extra runtimes or packages, and about 0.3% of one CPU core while in the tray.
+- **Lightweight:** no extra runtimes or packages, about 24 MB of memory (more with chat on), and about 0.3% of one CPU core while in the tray.
 
 ## Install
 
@@ -63,49 +68,52 @@ It's built to run all day while you stream, using almost no CPU or memory.
 
 ## How to use
 
-On first launch the app scans your PC for games. A **Get started** card then walks you through three steps:
+On first launch the app scans your PC for games. A **Finish setting up** card on the **Live** tab then walks you through three steps:
 
 1. **Connect Twitch.**
    - Click **Connect**. Twitch opens in your browser with your code already filled in.
-   - Check that it matches the code in the app, then click **Activate** and **Authorize**.
+   - Check that it matches the code shown in **Settings**, then click **Activate** and **Authorize**.
    - The app notices by itself and comes back to the front.
 
-   ![Twitch](images/twitch.png)
+2. **Find your games.** This happens on first launch. After that the app quietly looks for newly installed games once an hour (never while you're playing), or you can click **Scan for games** on the **Games** tab any time.
+3. **Turn on game detection.** It's the switch at the top right, and it's on by default.
 
-2. **Find your games.** This happens on first launch. After that the app quietly looks for newly installed games once an hour (never while you're playing), or you can click **Scan for games** any time.
-3. **Turn on game detection.** It's the switch at the bottom left, and it's on by default.
+That's it. Start a game and the **Live** tab shows it *On air* with its cover art, how long it's been running, and the category your channel is set to.
 
-That's it. Start a game and the *Now playing* card shows it, along with the category your channel is set to.
+**The three tabs**
+- **Live:** what's on air right now, your chat and stream activity (if you turned them on), and the settings you change mid-stream.
+- **Games:** your library as covers or a list. Search with **Ctrl F**, filter by platform, or pick **Hidden** to see hidden games.
+- **Settings:** your Twitch account, stream tools, behaviour and updates.
 
-**Grid view:** click the grid button next to the search box to see every game as a cover banner.
-
-![Grid](images/grid.png)
+A **Chat** tab appears when you click **Open** on the chat box, and goes away with its ×.
 
 **Tips**
-- **A game wasn't found?** Click **Add game** and pick its install folder. Anything launched from that folder counts as that game.
-- **Hide something that isn't a game:** hover over it and click the eye icon. You can bring it back from **Hidden games**.
+- **A game wasn't found?** Click **Add game** and pick its install folder in the panel that opens. Anything launched from that folder counts as that game.
+- **Hide something that isn't a game:** hover over it and click the eye icon. You can bring it back from the **Hidden** filter.
 - **Start a game from the app:** hover over it and click the play button. It starts through its own launcher (Steam, Epic, Riot Client, Battle.net, Ubisoft Connect, Xbox), or its exe for everything else.
-- **Set a title and tags for a game:** hover over it and click the pencil. Fill in only what you want changed. Games with a profile show a *Profile* chip.
+- **Set a title and tags for a game:** click the game (or its pencil) to open its panel, and fill in only what you want changed. Games with a profile show a *Profile* badge.
 - **Closing the window keeps the app running in the tray.** Right-click the tray icon to quit or to turn detection on and off.
-- **Settings** (Twitch tab):
-  - Turn off *"Switch to Just Chatting when I close a game"* to keep the last game's category.
-  - Turn on *"Only switch while I'm live"* if you don't want anything changed while you're offline.
+- **Behaviour** (on the Live tab and in Settings):
+  - Turn off *"Back to Just Chatting"* to keep the last game's category.
+  - Turn on *"Only while I'm live"* if you don't want anything changed while you're offline.
   - Turn notifications on or off.
+  - *Title when a game closes:* leave it empty to get your previous title back, or type a fixed one.
+- **Chat, activity and viewers** are switched on in **Settings → Stream tools**.
 
 ## Privacy & safety
 
 - **You sign in on twitch.tv.** The app uses Twitch's device sign-in, the flow Twitch recommends for desktop apps. Your password never touches the app, and no secret key is built into it.
-- **One permission only:** *Manage your broadcast* (`channel:manage:broadcast`). The app uses it to:
-  - change your category,
-  - set the title and tags from a game profile, if you made one,
-  - read your current category, so it never overwrites one you picked yourself.
+- **Two permissions:**
+  - *Manage your broadcast* (`channel:manage:broadcast`), required. The app uses it to change your category, set and restore your title and tags, and read your current category so it never overwrites one you picked yourself.
+  - *Read your followers* (`moderator:read:followers`), only used for new followers in the stream activity feed. Sign-ins from before 2.0.2 don't have it, and everything else keeps working without it.
 
-  Checking whether you're live needs no extra permission.
-- **Tokens are checked.** Before saving a sign-in, the app confirms with Twitch that the token was made for this app with only that permission. The app checks again every hour.
+  Checking whether you're live, the viewer count and chat badges need no extra permission. Chat is read anonymously, like a logged-out viewer.
+- **Tokens are checked.** Before saving a sign-in, the app confirms with Twitch that the token was made for this app and can manage your broadcast. The app checks again every hour.
 - **Stored encrypted.** The sign-in is encrypted with Windows DPAPI, which ties it to your Windows account and this app. It's only ever sent to Twitch, and only over HTTPS.
 - **Disconnect any time.** Disconnecting also cancels the sign-in on Twitch's side.
 - **No tracking or telemetry.** The app only talks to:
-  - Twitch, for your category, title and tags, and to check whether you're live.
+  - Twitch, for your category, title and tags, to check whether you're live, and for chat, activity and viewers if you turned them on.
+  - 7TV and BetterTTV, for chat emotes, only while chat is on. Only your Twitch user ID is sent.
   - GitHub, to check for updates.
   - Steam's and Twitch's image servers, for game covers.
   - Steam's store search, to find covers for games from other launchers. Only the game's name is sent.

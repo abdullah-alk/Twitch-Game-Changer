@@ -2,7 +2,7 @@
 fake imaging - nothing is downloaded or drawn."""
 import os, sys, tempfile, json, time
 from unittest import mock
-os.environ["HOME"] = tempfile.mkdtemp()
+os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import TwitchGameChanger as M
 

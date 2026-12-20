@@ -2,7 +2,7 @@
 Fake launcher files and a fake opener - nothing is ever started."""
 import os, sys, json, tempfile
 from unittest import mock
-os.environ["HOME"] = tempfile.mkdtemp()
+os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import TwitchGameChanger as M
 
@@ -94,5 +94,5 @@ app.post.side_effect = lambda kind, p=None: (p(), done.set())
 with mock.patch.object(M, "launch_game", lambda g: False):
     M.App.play_game(app, celeste)
     assert done.wait(2)
-assert app.toast.show.call_args_list[-1][0] == ("Couldn't start Celeste - open it from its launcher", "error")
+assert app.toast.show.call_args_list[-1][0] == ("Couldn't start Celeste, open it from its launcher", "error")
 print("LAUNCH TESTS PASSED")

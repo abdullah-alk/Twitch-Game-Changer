@@ -7,6 +7,7 @@ cryptography), so the app is smaller, starts faster and uses less RAM and CPU
 while it sits in the tray all day.
 """
 import base64
+import collections
 import ctypes
 import hashlib
 import json
@@ -25,14 +26,13 @@ import urllib.request
 import webbrowser
 import zlib
 from pathlib import Path
-
 import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import filedialog
+from tkinter import filedialog, font as tkfont
+
 
 try:
     from icons import ICONS
-except Exception:  # icons are optional, the UI still works without them
+except Exception:  # logos are optional, the UI still works without them
     ICONS = {}
 
 IS_WIN = sys.platform == "win32"
@@ -69,6 +69,7 @@ SETTINGS_FILE = APP_DIR / "settings.json"
 CATEGORY_CACHE_FILE = APP_DIR / "category_cache.json"
 PROFILES_FILE = APP_DIR / "game_profiles.json"
 UPDATE_CHECK_FILE = APP_DIR / "last_update_check.json"
+TITLE_FILE = APP_DIR / "title_before_game.json"   # your title from before a game's profile changed it
 ART_DIR = APP_DIR / "art"
 
 
@@ -1177,7 +1178,9 @@ class Monitor:
 # ----------------------------------------------------------------------------
 class Twitch:
     CLIENT_ID = "bx6wngghort5hzinkao14iokr4gj43"
-    SCOPES = "channel:manage:broadcast"
+    SCOPES = "channel:manage:broadcast"            # required: older sign-ins have only this
+    FOLLOWERS = "moderator:read:followers"         # optional: new followers in the activity feed
+    ASK = f"{SCOPES} {FOLLOWERS}"                   # what a new sign-in asks for
     TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 
     def __init__(self):
@@ -1221,7 +1224,7 @@ class Twitch:
     def start_device_flow(self):
         """Returns (data, error). data['verification_uri'] already contains the code."""
         st, d = http("POST", "https://id.twitch.tv/oauth2/device",
-                     data={"client_id": self.CLIENT_ID, "scopes": self.SCOPES})
+                     data={"client_id": self.CLIENT_ID, "scopes": self.ASK})
         if st == 200 and d and d.get("device_code") and d.get("user_code"):
             uri = d.get("verification_uri") or ""
             if urllib.parse.urlsplit(uri).hostname not in ("www.twitch.tv", "twitch.tv"):
@@ -1238,7 +1241,7 @@ class Twitch:
             if cancel.wait(interval):
                 return False, "cancelled"
             st, t = http("POST", self.TOKEN_URL, data={
-                "client_id": self.CLIENT_ID, "scopes": self.SCOPES, "device_code": d["device_code"],
+                "client_id": self.CLIENT_ID, "scopes": self.ASK, "device_code": d["device_code"],
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
             if cancel.is_set():
                 return False, "cancelled"
@@ -1274,6 +1277,7 @@ class Twitch:
             self.refresh_token = t.get("refresh_token")
             self.user_id = info.get("user_id")
             self.login = info.get("login") or ""
+            self.scopes = set(info.get("scopes") or [])
             exp = int(info.get("expires_in") or t.get("expires_in") or 0)
             self.expires_at = now + exp if exp else 0
             self.validated_at = now
@@ -1317,6 +1321,7 @@ class Twitch:
                     self.save()
                     return False
                 self.validated_at = now
+                self.scopes = set(d.get("scopes") or [])
                 exp = int(d.get("expires_in") or 0)
                 self.expires_at = now + exp if exp else 0
                 changed = (d.get("user_id"), d.get("login")) != (self.user_id, self.login)
@@ -1469,6 +1474,14 @@ class Twitch:
                 return True, cat[1]
             return False, f"Twitch said no (error {st})" if st else "Can't reach Twitch"
 
+    def set_title(self, title):
+        with self.lock:
+            if not self.validate() or not self.user_id:
+                return False
+            st, _ = self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
+                              json_body={"title": title})
+            return st == 204
+
     def get_channel(self):
         """The channel's current {game_id, game_name, title, tags}, or None if it can't be read."""
         with self.lock:
@@ -1490,6 +1503,50 @@ class Twitch:
             if st == 200 and d is not None and isinstance(d.get("data"), list):
                 return any(x.get("type", "live") == "live" for x in d["data"])
             return None
+
+    scopes = frozenset()   # filled in by validate()
+
+    @property
+    def can_followers(self):
+        return self.FOLLOWERS in self.scopes
+
+    def followers(self):
+        """Newest followers [(user_id, name)], newest first, or None if it can't be checked."""
+        with self.lock:
+            if not self.validate() or not self.user_id or not self.can_followers:
+                return None
+            st, d = self._api("GET", "https://api.twitch.tv/helix/channels/followers",
+                              params={"broadcaster_id": self.user_id, "first": "20"})
+            if st != 200 or d is None or not isinstance(d.get("data"), list):
+                return None
+            return [(x.get("user_id"), x.get("user_name") or x.get("user_login") or "Someone") for x in d["data"]]
+
+    def chat_badges(self):
+        """{"set/version": image url} for Twitch's global badges and your channel's own (subs, bits)."""
+        out = {}
+        with self.lock:
+            if not self.validate() or not self.user_id:
+                return out
+            for url, kw in (("https://api.twitch.tv/helix/chat/badges/global", {}),
+                            ("https://api.twitch.tv/helix/chat/badges", {"params": {"broadcaster_id": self.user_id}})):
+                st, d = self._api("GET", url, **kw)
+                if st == 200 and d and isinstance(d.get("data"), list):
+                    for bset in d["data"]:
+                        for v in bset.get("versions") or ():
+                            if v.get("image_url_1x"):
+                                out[f"{bset.get('set_id')}/{v.get('id')}"] = v["image_url_1x"]
+        return out
+
+    def stream_info(self):
+        """{"live", "viewers"} from Get Streams, or None if it can't be checked right now."""
+        with self.lock:
+            if not self.validate() or not self.user_id:
+                return None
+            st, d = self._api("GET", "https://api.twitch.tv/helix/streams", params={"user_id": self.user_id})
+            if st != 200 or d is None or not isinstance(d.get("data"), list):
+                return None
+            live = next((x for x in d["data"] if x.get("type", "live") == "live"), None)
+            return {"live": bool(live), "viewers": int((live or {}).get("viewer_count") or 0)}
 
     def current_category(self):
         c = self.get_channel()
@@ -1524,7 +1581,7 @@ class CategoryWorker:
         if start:
             threading.Thread(target=self._run, daemon=True).start()
 
-    def request(self, game, force=True, profile=None):
+    def request(self, game, force=True, profile=None, category=True):
         with self.cv:
             prev = self.pending if self.pending is not self._NONE else self.held
             if prev and prev["force"] and prev["game"] is not None:
@@ -1536,7 +1593,7 @@ class CategoryWorker:
             elif game in self.unapplied:
                 # its launch never reached Twitch (e.g. you weren't live yet): it still counts as one
                 force, profile = True, self.unapplied.pop(game)
-            self.pending = {"game": game, "force": force, "profile": profile}
+            self.pending = {"game": game, "force": force, "profile": profile, "category": category}
             self.gen += 1
             self.cv.notify()
 
@@ -1571,12 +1628,17 @@ class CategoryWorker:
         if not t.connected:
             self.post("category", (False, "Twitch isn't connected", game))
             return "done"
+        if not req.get("category", True) and not self._title_target():
+            return "done"       # nothing to put back, and the category stays
         if self.settings().get("live_only"):
             live = t.is_live()
             if live is not True:
                 self.post("live_wait", "offline" if live is False else "unknown")
                 return "wait_live"  # change nothing until we know you're live
         self.post("live_wait", None)
+        res = self._titles(req)
+        if res != "done" or not req.get("category", True):
+            return res
         self.post("category_busy", game)
         if not req["force"]:
             chan = t.get_channel()  # what's set now, to protect a category you picked yourself
@@ -1584,12 +1646,17 @@ class CategoryWorker:
                 if not t.connected:
                     self.post("category", (False, "Please reconnect Twitch", game))
                     return "done"
-                self.post("category", (False, "Can't read your Twitch category - retrying", game))
+                self.post("category", (False, "Can't read your Twitch category, retrying", game))
                 return "retry"  # never change what we can't see
             if not t.app_set_id or chan["game_id"] != t.app_set_id:
                 self.post("category_kept", (chan["game_name"], game))
                 return "done"
         ok, info = t.apply(game, req.get("profile"))
+        new_title = ((req.get("profile") or {}).get("title") or "").strip()
+        if ok and new_title:
+            saved = read_json(TITLE_FILE, {}) or {}
+            if "title" in saved:
+                write_json(TITLE_FILE, dict(saved, set=new_title))
         if ok:
             with self.cv:
                 self.unapplied.pop(game, None)
@@ -1597,6 +1664,43 @@ class CategoryWorker:
                     self.held = None  # applied: a newer request mustn't count it as unapplied
         self.post("category", (ok, info, game))
         return "done" if ok else "retry"
+
+
+    def _title_target(self):
+        """The title to go back to when a game closes: the fixed one, else the one from before."""
+        fixed = (self.settings().get("fixed_title") or "").strip()
+        return fixed or (read_json(TITLE_FILE, {}) or {}).get("title")
+
+    def _titles(self, req):
+        """Remember your title before a profile replaces it; put it back when the game closes
+        (or a game without a profile title starts). Returns "done" or "retry"."""
+        t, game = self.twitch, req["game"]
+        new_title = ((req.get("profile") or {}).get("title") or "").strip()
+        saved = read_json(TITLE_FILE, {}) or {}
+        if game is not None and new_title:
+            if "title" not in saved:
+                chan = t.get_channel()
+                if chan is None:
+                    return "retry"      # never overwrite a title we couldn't save first
+                write_json(TITLE_FILE, {"title": chan["title"], "set": None})
+            return "done"               # apply() sends the profile title
+        launched_plain = game is not None and req["force"] and "title" in saved
+        if game is not None and not launched_plain:
+            return "done"               # alt-tab between running games: titles stay
+        fixed = (self.settings().get("fixed_title") or "").strip() if game is None else ""
+        target = fixed or saved.get("title")
+        if not target:
+            return "done"
+        chan = t.get_channel()
+        if chan is None:
+            return "retry"
+        # the saved title only comes back if the profile's title is still up (you didn't change it yourself)
+        if (fixed or saved.get("set") in (None, chan["title"])) and chan["title"] != target:
+            if not t.set_title(target):
+                return "retry"
+        if "title" in saved:
+            write_json(TITLE_FILE, {})
+        return "done"
 
 
 # ----------------------------------------------------------------------------
@@ -2089,7 +2193,7 @@ class ArtStore:
     """Finds, converts and caches game icons and covers in a background thread.
     The UI only ever loads small ready-made PNGs from disk."""
     RETRY_AFTER = 7 * 24 * 3600
-    VERSION = 2   # bump when art gets better: older cached images and misses are made again
+    VERSION = 3   # bump when art gets better or changes size: older cached images and misses are made again
 
     def __init__(self, twitch, post, icon_px, cover_w, cover_h):
         ART_DIR.mkdir(parents=True, exist_ok=True)
@@ -2100,7 +2204,8 @@ class ArtStore:
         self.q = queue.PriorityQueue()
         self.seq = 0
         self.pending = set()
-        self.images = {}       # (kind, key) -> PhotoImage (UI thread only)
+        self.images = {}       # (kind, key) -> PNG path, or None for a known miss
+        self.remade = set()
         self.seen_exe = {}     # key -> exe the game was seen running from
         self._thread = None
 
@@ -2108,52 +2213,29 @@ class ArtStore:
         size = f"{self.icon_px}" if kind == "icon" else f"{self.cover_w}x{self.cover_h}"
         return ART_DIR / f"{kind}_{key}_{size}_v{self.VERSION}.png"
 
-    MAX_COVERS = 90  # decoded covers kept in memory (a screen shows ~30); others reload from disk
-
     def get(self, kind, game):
-        """UI thread: return a PhotoImage, or None (and queue the work)."""
+        """Logic thread: path of the ready-made PNG, or None (and queue the work)."""
         key = name_key(game.name)
         ik = (kind, key)
         if ik in self.images:
-            img = self.images.pop(ik)
-            self.images[ik] = img  # most recently used last
-            return img
+            return self.images[ik]
         p = self.path(kind, key)
         if p.exists():
-            try:
-                img = tk.PhotoImage(file=str(p))
-                self.images[ik] = img
-                if kind == "cover":
-                    self._trim_covers(img)
-                return img
-            except tk.TclError:
-                pass
+            self.images[ik] = str(p)
+            return self.images[ik]
         with self.lock:
             entry = self.index.get(f"{kind}:{key}")
         if entry:
             fresh = time.time() - entry.get("t", 0) < self.RETRY_AFTER and entry.get("v") == self.VERSION
             twitch_new = kind == "cover" and self.twitch.connected and not entry.get("tw")
-            if fresh and not twitch_new:
+            remake = entry.get("ok") and ik not in self.remade   # made before, at another size
+            if remake:
+                self.remade.add(ik)
+            if fresh and not twitch_new and not remake:
                 self.images[ik] = None
                 return None
         self.request(kind, game)
         return None
-
-    def _trim_covers(self, keep):
-        """Forget the least recently used covers beyond MAX_COVERS - never one still on screen."""
-        covers = [k for k, v in self.images.items() if k[0] == "cover" and v is not None]
-        extra = len(covers) - self.MAX_COVERS
-        for k in covers:
-            if extra <= 0:
-                break
-            img = self.images[k]
-            try:
-                in_use = img is keep or bool(int(img.tk.call("image", "inuse", img.name)))
-            except (tk.TclError, ValueError):
-                in_use = True
-            if not in_use:
-                del self.images[k]
-                extra -= 1
 
     def request(self, kind, game):
         key = name_key(game.name)
@@ -2317,7 +2399,7 @@ def download_update(url, sums_url, progress):
     Returns its path, or raises UpdateError. A file that fails the check is deleted."""
     bad_sums = "This release's checksum is missing or broken, so the update can't be verified and wasn't installed."
     if not url:
-        raise UpdateError("No installer attached to this release - use the release page.")
+        raise UpdateError("No installer attached to this release. Use the release page.")
     if not sums_url:
         raise UpdateError(bad_sums)
     try:
@@ -2356,7 +2438,7 @@ def download_update(url, sums_url, progress):
             raise UpdateError("Download failed. Check your internet and try again.")
         if h.hexdigest() != expected:
             raise UpdateError("The download doesn't match the release's checksum. "
-                              "It was deleted and not run - get the update from the release page.")
+                              "It was deleted and not run. Get the update from the release page.")
         ok = True
         return str(target)
     finally:
@@ -2578,27 +2660,431 @@ class Tray:
             self.on_event(actions[cmd])
 
 
-def enable_dpi_awareness():
-    if not IS_WIN:
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
+# ----------------------------------------------------------------------------
+# Stream tools (each one is off until you switch it on in Settings; off = no thread, no socket)
+# ----------------------------------------------------------------------------
+def irc_unescape(v):
+    out, i = [], 0
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            out.append({"s": " ", ":": ";", "\\": "\\", "r": "\r", "n": "\n"}.get(v[i + 1], v[i + 1]))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def parse_irc(line):
+    """'@tags :prefix CMD params :trailing' -> (tags, nick, cmd, params, trailing)."""
+    tags = {}
+    if line.startswith("@"):
+        raw, _, line = line[1:].partition(" ")
+        for kv in raw.split(";"):
+            k, _, v = kv.partition("=")
+            tags[k] = irc_unescape(v)
+    nick = ""
+    if line.startswith(":"):
+        prefix, _, line = line[1:].partition(" ")
+        nick = prefix.split("!", 1)[0]
+    trailing = None
+    if " :" in line:
+        line, trailing = line.split(" :", 1)
+    elif line.startswith(":"):
+        line, trailing = "", line[1:]
+    parts = line.split()
+    return tags, nick, (parts[0] if parts else ""), parts[1:], trailing
+
+
+TWITCH_EMOTE = "https://static-cdn.jtvnw.net/emoticons/v2/{}/static/dark/1.0"
+
+
+def chat_parts(text, emote_tag, names):
+    """Split a message into ("t", text) and ("e", url, code) parts. Twitch's own emotes come by
+    position in the emotes tag; 7TV/BetterTTV emotes are whole words found in `names`."""
+    spans = []
+    for part in (emote_tag or "").split("/"):
+        eid, _, ranges = part.partition(":")
+        for r in ranges.split(",") if eid and ranges else ():
+            a, _, b = r.partition("-")
+            if a.isdigit() and b.isdigit():
+                spans.append((int(a), int(b), TWITCH_EMOTE.format(eid)))
+    spans.sort()
+    out = []
+
+    def words(s):
+        for w in re.split(r"(\s+)", s):
+            if not w:
+                continue
+            url = names.get(w) if not w.isspace() else None
+            if url:
+                out.append(("e", url, w))
+            elif out and out[-1][0] == "t":
+                out[-1] = ("t", out[-1][1] + w)
+            else:
+                out.append(("t", w))
+    i = 0
+    for a, b, url in spans:
+        if a < i or b >= len(text):
+            continue
+        words(text[i:a])
+        out.append(("e", url, text[a:b + 1]))
+        i = b + 1
+    words(text[i:])
+    return out
+
+
+def lzw_decode(data, min_size, npix):
+    """GIF's LZW: codes -> colour indexes."""
+    clear = 1 << min_size
+    eoi = clear + 1
+    base = [bytes([i]) for i in range(clear)] + [b"", b""]
+    dic, size, prev = list(base), min_size + 1, None
+    out = bytearray()
+    acc = nb = i = 0
+    while len(out) < npix:
+        while nb < size:
+            if i >= len(data):
+                return out
+            acc |= data[i] << nb
+            nb += 8
+            i += 1
+        code = acc & ((1 << size) - 1)
+        acc >>= size
+        nb -= size
+        if code == clear:
+            dic, size, prev = list(base), min_size + 1, None
+            continue
+        if code == eoi:
+            break
+        if code < len(dic):
+            entry = dic[code]
+            if prev is not None:
+                dic.append(prev + entry[:1])
+        elif prev is not None:
+            entry = prev + prev[:1]
+            dic.append(entry)
+        else:
+            break
+        out += entry
+        prev = entry
+        if len(dic) == 1 << size and size < 12:
+            size += 1
+    return out
+
+
+def gif_frames(data, max_frames=48):
+    """A GIF as full RGBA frames [(rgba, delay_ms)], composited the way browsers do. (w, h, frames)."""
+    if data[:6] not in (b"GIF87a", b"GIF89a") or len(data) < 13:
+        return None
+    w, h, flags = struct.unpack("<HHB", data[6:11])
+    pos, gct = 13, None
+    if flags & 0x80:
+        n = 3 << ((flags & 7) + 1)
+        gct, pos = data[pos:pos + n], pos + n
+    canvas = bytearray(w * h * 4)
+    frames, delay, disposal, trans = [], 100, 0, None
+    while pos < len(data) and len(frames) < max_frames:
+        b = data[pos]
+        pos += 1
+        if b == 0x21:                                   # extension
+            label = data[pos]
+            pos += 1
+            if label == 0xF9 and pos + 4 < len(data):  # graphic control: delay, disposal, transparency
+                packed, d = data[pos + 1], data[pos + 2] | data[pos + 3] << 8
+                delay, disposal = (d * 10 if d >= 2 else 100), (packed >> 2) & 7
+                trans = data[pos + 4] if packed & 1 else None
+            while pos < len(data) and data[pos]:
+                pos += data[pos] + 1
+            pos += 1
+        elif b == 0x2C:                                 # an image
+            x, y, fw, fh, f2 = struct.unpack("<HHHHB", data[pos:pos + 9])
+            pos += 9
+            ct = gct
+            if f2 & 0x80:
+                n = 3 << ((f2 & 7) + 1)
+                ct, pos = data[pos:pos + n], pos + n
+            min_code = data[pos]
+            pos += 1
+            chunks = []
+            while pos < len(data) and data[pos]:
+                chunks.append(data[pos + 1:pos + 1 + data[pos]])
+                pos += data[pos] + 1
+            pos += 1
+            if not ct:
+                return None
+            idx = lzw_decode(b"".join(chunks), min_code, fw * fh)
+            rows = list(range(fh))
+            if f2 & 0x40:                                # interlaced row order
+                rows = list(range(0, fh, 8)) + list(range(4, fh, 8)) + list(range(2, fh, 4)) + list(range(1, fh, 2))
+            before = bytes(canvas) if disposal == 3 else None
+            for r, row in enumerate(rows):
+                cy = y + row
+                if cy >= h:
+                    continue
+                line = idx[r * fw:(r + 1) * fw]
+                for col, ci in enumerate(line):
+                    cx = x + col
+                    if ci == trans or cx >= w or ci * 3 + 2 >= len(ct):
+                        continue
+                    o = (cy * w + cx) * 4
+                    canvas[o:o + 4] = bytes((ct[ci * 3], ct[ci * 3 + 1], ct[ci * 3 + 2], 255))
+            frames.append((bytes(canvas), delay))
+            if disposal == 2:                            # clear this frame's area for the next one
+                for row in range(y, min(h, y + fh)):
+                    o = (row * w + x) * 4
+                    canvas[o:o + min(fw, w - x) * 4] = bytes(min(fw, w - x) * 4)
+            elif disposal == 3 and before is not None:
+                canvas[:] = before
+            delay, disposal, trans = 100, 0, None
+        else:
+            break
+    return w, h, frames
+
+
+class Emotes:
+    """Twitch, 7TV and BetterTTV emotes. Only the names are loaded up front; an image is downloaded
+    the first time it appears in chat, as PNG (or GIF when animated: Tk shows its first frame)."""
+    MAX_BYTES = 512 * 1024
+
+    def __init__(self, user_id):
+        self.user_id = user_id
+        self.names = {}     # code -> image url
+        self.data = {}      # url -> bytes or None
+        self.lock = threading.Lock()
+
+    def _json(self, url):
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
+            req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read(4 * 1024 * 1024))
         except Exception:
+            return None
+
+    def load(self):
+        names = {}
+        bttv = [self._json("https://api.betterttv.net/3/cached/emotes/global") or []]
+        u = self._json(f"https://api.betterttv.net/3/cached/users/twitch/{self.user_id}") or {}
+        bttv.append((u.get("channelEmotes") or []) + (u.get("sharedEmotes") or []))
+        for group in bttv:
+            for e in group if isinstance(group, list) else ():
+                if e.get("code") and e.get("id"):
+                    names[e["code"]] = f"https://cdn.betterttv.net/emote/{e['id']}/1x"
+        sets = [(self._json("https://7tv.io/v3/emote-sets/global") or {}).get("emotes")]
+        sets.append(((self._json(f"https://7tv.io/v3/users/twitch/{self.user_id}") or {}).get("emote_set") or {}).get("emotes"))
+        for group in sets:     # 7TV last: a channel's 7TV emote wins over a BetterTTV one with the same name
+            for e in group or ():
+                host = (e.get("data") or {}).get("host") or {}
+                files = {f.get("name") for f in host.get("files") or ()}
+                pick = next((f for f in ("1x.png", "1x.gif") if f in files), None)
+                if e.get("name") and host.get("url") and pick:
+                    names[e["name"]] = "https:" + host["url"] + "/" + pick if host["url"].startswith("//") else host["url"] + "/" + pick
+        self.names = names
+
+    MAX_ANIM_PIXELS = 128 * 64
+
+    def _animated(self, b):
+        """An animated GIF becomes ready-made PNG frames (Tk's own GIF frame loading uses ~10 MB each)."""
+        g = gif_frames(b)
+        if not g or len(g[2]) < 2 or g[0] * g[1] > self.MAX_ANIM_PIXELS:
+            return None
+        w, h, frames = g
+        return {"frames": [(base64.b64encode(png_bytes(w, h, rgba)).decode(), d) for rgba, d in frames]}
+
+    def fetch(self, url):
+        with self.lock:
+            if url in self.data:
+                return
+        b = None
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                b = r.read(self.MAX_BYTES + 1)
+            if len(b) > self.MAX_BYTES or not (b.startswith(b"\x89PNG") or b.startswith(b"GIF8")):
+                b = None
+            elif b.startswith(b"GIF8"):
+                b = self._animated(b) or b
+        except Exception:
+            b = None
+        with self.lock:
+            if len(self.data) > 2000:
+                self.data.clear()
+            self.data[url] = b
+
+
+class TwitchChat:
+    """Reads your channel's chat anonymously (Twitch IRC over TLS, no extra permission). Messages go to
+    the chat view; subs, gifts, raids and cheers also go to the activity feed."""
+    HOST, PORT = "irc.chat.twitch.tv", 6697
+    EVENT_KINDS = {"sub": "sub", "resub": "sub", "subgift": "gift", "submysterygift": "gift",
+                   "giftpaidupgrade": "sub", "primepaidupgrade": "sub", "raid": "raid", "announcement": "note"}
+
+    def __init__(self, login, user_id, post, emotes_on, twitch=None):
+        self.login, self.post, self.twitch = login.lower(), post, twitch
+        self.emotes = Emotes(user_id) if emotes_on and user_id else None
+        self.badges = {}    # "set/version" -> image url
+        self.stop_ev = threading.Event()
+        self.sock = None
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.stop_ev.set()
+        try:
+            if self.sock:
+                self.sock.close()
+        except OSError:
             pass
 
+    def _run(self):
+        import ssl
+        import random
+        if self.emotes:
+            self.emotes.load()
+            if self.twitch:
+                try:
+                    self.badges = self.twitch.chat_badges()
+                except Exception:
+                    self.badges = {}
+        wait = 2
+        while not self.stop_ev.is_set():
+            self.post("chat_state", "connecting")
+            try:
+                raw = socket.create_connection((self.HOST, self.PORT), timeout=15)
+                self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.HOST)
+                self.sock.settimeout(400)   # Twitch pings about every 5 minutes
+                nick = f"justinfan{random.randint(10000, 99999)}"
+                self.sock.sendall(f"CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\nNICK {nick}\r\n"
+                                  f"JOIN #{self.login}\r\n".encode())
+                buf = b""
+                while not self.stop_ev.is_set():
+                    chunk = self.sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    *lines, buf = buf.split(b"\r\n")
+                    for ln in lines:
+                        self._line(ln.decode("utf-8", "replace"))
+                    wait = 2
+            except Exception:
+                pass
+            finally:
+                try:
+                    self.sock and self.sock.close()
+                except OSError:
+                    pass
+            if self.stop_ev.is_set():
+                return
+            self.post("chat_state", "offline")
+            self.stop_ev.wait(wait)
+            wait = min(60, wait * 2)
 
-def dark_title_bar(win, color="#0c0c0e"):
-    if not IS_WIN:
+    def _line(self, line):
+        if line.startswith("PING"):
+            self.sock.sendall(b"PONG :tmi.twitch.tv\r\n")
+            return
+        tags, nick, cmd, params, text = parse_irc(line)
+        if cmd == "ROOMSTATE" or cmd == "366":
+            self.post("chat_state", "connected")
+        elif cmd == "PRIVMSG" and text is not None:
+            if text.startswith("\x01ACTION ") and text.endswith("\x01"):
+                text = text[8:-1]
+            name = tags.get("display-name") or nick
+            if tags.get("bits"):
+                n = int(tags["bits"]) if tags["bits"].isdigit() else 0
+                self.post("stream_event", {"kind": "cheer", "text": f"{name} cheered {n:,} bit{'s' if n != 1 else ''}",
+                                           "msg": text})
+            self.post("chat_msg", self._msg(tags, nick, name, text))
+        elif cmd == "USERNOTICE":
+            kind = self.EVENT_KINDS.get(tags.get("msg-id"))
+            system = tags.get("system-msg") or ""
+            if kind:
+                ev = {"kind": kind, "text": system, "msg": text or ""}
+                if kind == "raid":
+                    ev["viewers"] = tags.get("msg-param-viewerCount")
+                self.post("stream_event", ev)
+                m = self._msg(tags, nick, tags.get("display-name") or nick, text or "")
+                m["event"] = system
+                self.post("chat_msg", m)
+        elif cmd == "CLEARCHAT":
+            self.post("chat_clear", text.lower() if text else None)
+        elif cmd == "CLEARMSG":
+            self.post("chat_delete", tags.get("target-msg-id"))
+
+    def _msg(self, tags, nick, name, text):
+        parts = chat_parts(text, tags.get("emotes"), self.emotes.names if self.emotes else {})
+        badges = []
+        if self.emotes:
+            badges = [self.badges[b] for b in (tags.get("badges") or "").split(",") if b in self.badges][:4]
+            for url in badges + [p[1] for p in parts if p[0] == "e"]:
+                self.emotes.fetch(url)
+        else:
+            parts = [("t", "".join(p[-1] if p[0] == "e" else p[1] for p in parts))]
+        return {"id": tags.get("id"), "login": tags.get("login") or nick, "name": name, "badges": badges, "color": tags.get("color") or "", "parts": parts}
+
+
+class FollowWatch:
+    """New followers, from Twitch's follower list every 30 seconds (the first look only notes who's there)."""
+
+    def __init__(self, twitch, post):
+        self.twitch, self.post = twitch, post
+        self.stop_ev = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.stop_ev.set()
+
+    def _run(self):
+        seen = None
+        while not self.stop_ev.is_set():
+            try:
+                got = self.twitch.followers()
+            except Exception:
+                got = None
+            if got is not None and not self.stop_ev.is_set():
+                if seen is not None:
+                    for uid, name in reversed(got):
+                        if uid not in seen:
+                            self.post("stream_event", {"kind": "follow", "text": f"{name} followed", "msg": ""})
+                seen = (seen or set()) | {uid for uid, _ in got}
+                if len(seen) > 5000:
+                    seen = {uid for uid, _ in got}
+            self.stop_ev.wait(30)
+
+
+class ViewerWatch:
+    """Your viewer count, from Twitch's Get Streams once a minute."""
+
+    def __init__(self, twitch, post):
+        self.twitch, self.post = twitch, post
+        self.stop_ev = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.stop_ev.set()
+
+    def _run(self):
+        while not self.stop_ev.is_set():
+            try:
+                info = self.twitch.stream_info()
+            except Exception:
+                info = None
+            if not self.stop_ev.is_set():
+                self.post("viewers", info)
+            self.stop_ev.wait(60)
+
+
+def dark_title_bar(hwnd, color="#0b0b0d"):
+    """Dark caption bar (Windows 10/11) so the window frame matches the page."""
+    if not IS_WIN or not hwnd:
         return
     try:
-        win.update_idletasks()
-        u32 = ctypes.windll.user32
-        u32.GetParent.restype = ctypes.c_void_p
-        u32.GetParent.argtypes = [ctypes.c_void_p]
-        hwnd = u32.GetParent(win.winfo_id())
         dwm = ctypes.windll.dwmapi
         on = ctypes.c_int(1)
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new / old builds)
@@ -2630,198 +3116,6 @@ def single_instance():
         return False  # couldn't tell - just run
 
 
-# ============================================================================
-# UI
-# ============================================================================
-C = {
-    "bg": "#0c0c0e",
-    "side_top": "#1b1b1f",
-    "side_bot": "#0e0e10",
-    "card": "#141417",
-    "card_top": "#1f1f24",
-    "card_bot": "#131316",
-    "hover": "#1c1c20",
-    "input": "#17171a",
-    "line": "#26262b",
-    "line_hi": "#3a3a41",
-    "chip": "#222226",
-    "text": "#f4f4f5",
-    "muted": "#a1a1aa",
-    "dim": "#71717a",
-    "faint": "#52525b",
-    "accent": "#a970ff",
-    "accent_hi": "#bf94ff",
-    "accent_bg": "#2a1f3d",
-    "green": "#34d399",
-    "green_bg": "#11291f",
-    "red": "#f87171",
-    "amber": "#fbbf24",
-}
-
-S = 1.0  # UI scale (set from screen DPI)
-
-
-def px(v):
-    return int(round(v * S))
-
-
-def _rgb(c):
-    return int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)
-
-
-def mix(a, b, t):
-    ra, ga, ba = _rgb(a)
-    rb, gb, bb = _rgb(b)
-    t = max(0.0, min(1.0, t))
-    return "#%02x%02x%02x" % (int(ra + (rb - ra) * t), int(ga + (gb - ga) * t), int(ba + (bb - ba) * t))
-
-
-def ease_out(t):
-    return 1 - (1 - t) ** 3
-
-
-def ease_in_out(t):
-    return 4 * t * t * t if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
-
-
-def ease_out_expo(t):
-    """Fast start, long soft landing - the curve most modern apps use for things entering."""
-    return 1.0 if t >= 1 else 1 - 2 ** (-10 * t)
-
-
-def ease_out_back(t, s=1.25):
-    """A small spring-like overshoot, then settle (iOS / Linear style)."""
-    t -= 1
-    return 1 + (s + 1) * t ** 3 + s * t ** 2
-
-
-def round_rect(cv, x1, y1, x2, y2, r, **kw):
-    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
-    pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r, x2, y2 - r,
-           x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
-           x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1]
-    return cv.create_polygon(pts, smooth=True, **kw)
-
-
-def gradient_round(cv, x1, y1, x2, y2, r, c1, c2, tags=(), step=1):
-    """Rounded rectangle filled with a vertical gradient (drawn as thin lines)."""
-    h = int(y2 - y1)
-    q = max(0.5, min(r, (x2 - x1) / 2, h / 2) / 2)  # round_rect's corner curve spans r/2 (see mask_corners)
-    for i in range(0, h, step):
-        dy = min(i, h - 1 - i) + 0.5
-        inset = q * (1 - math.sqrt(dy / q)) ** 2 if dy < q else 0
-        cv.create_line(x1 + inset, y1 + i + step / 2, x2 - inset, y1 + i + step / 2, width=step,
-                       fill=mix(c1, c2, i / max(1, h - 1)), tags=tags)
-
-
-def draw_pencil(cv, cx, cy, tags=(), color="#d4d4d8"):
-    """Small "edit" pencil drawn with canvas shapes (the icon set has none)."""
-    cv.create_line(cx - px(3), cy + px(3), cx + px(5), cy - px(5), fill=color, width=max(2, px(3)), tags=tags)
-    cv.create_polygon(cx - px(6.5), cy + px(6.5), cx - px(5.5), cy + px(2.5), cx - px(2.5), cy + px(5.5),
-                      fill=color, outline="", tags=tags)
-
-
-def draw_play(cv, cx, cy, size, tags=(), color="#d4d4d8"):
-    """A rounded "play" triangle, optically centred (nudged right like every media app does)."""
-    s = size
-    cv.create_polygon(cx - s * 0.38, cy - s * 0.5, cx + s * 0.62, cy, cx - s * 0.38, cy + s * 0.5,
-                      fill=color, outline=color, width=max(1, px(1.5)), joinstyle="round", tags=tags)
-
-
-def mask_corners(cv, x1, y1, x2, y2, r, bg, tags=()):
-    """Round an image's corners by painting the background colour over them."""
-    # round_rect's corners are Tk splines, not circles: a quadratic curve spanning r/2 on each side
-    # (measured). Follow that exact curve so the mask meets the border with no sliver.
-    h = r / 2
-    for cx, cy, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
-        pts = [cx, cy]
-        for k in range(9):
-            t = k / 8
-            pts += [cx + sx * h * (1 - t) ** 2, cy + sy * h * t * t]
-        cv.create_polygon(pts, fill=bg, outline="", tags=tags)
-
-
-class Anim:
-    """Tiny tween helper based on Tk's after()."""
-
-    def __init__(self, widget):
-        self.w = widget
-        self.jobs = {}
-
-    def run(self, key, ms, fn, done=None, ease=ease_out):
-        self.cancel(key)
-        start = time.perf_counter()
-
-        def step():
-            t = min(1.0, (time.perf_counter() - start) * 1000 / ms)
-            try:
-                fn(ease(t))
-            except tk.TclError:
-                self.jobs.pop(key, None)
-                return
-            if t < 1:
-                self.jobs[key] = self.w.after(16, step)
-            else:
-                self.jobs.pop(key, None)
-                if done:
-                    done()
-        step()
-
-    def cancel(self, key):
-        job = self.jobs.pop(key, None)
-        if job:
-            try:
-                self.w.after_cancel(job)
-            except Exception:
-                pass
-
-
-class Icons:
-    def __init__(self):
-        self.key = min(("1.0", "1.5", "2.0"), key=lambda k: abs(float(k) - S))
-        self.cache = {}
-        # only one scale is ever used on this screen: let the others go
-        self.src = {name: scales.get(self.key) for name, scales in ICONS.items()}
-        ICONS.clear()
-
-    def __call__(self, name):
-        if name not in self.cache:
-            try:
-                self.cache[name] = tk.PhotoImage(data=self.src.pop(name), format="png")
-            except Exception:
-                self.cache[name] = None
-        return self.cache[name]
-
-
-ICON = None
-F = {}
-
-
-def setup_fonts(root):
-    fams = set(tkfont.families(root))
-    ui = next((f for f in ("Segoe UI", "Inter", "Helvetica Neue", "DejaVu Sans") if f in fams), "TkDefaultFont")
-    semi = "Segoe UI Semibold" if "Segoe UI Semibold" in fams else ui
-    w = "normal" if semi != ui else "bold"
-    spec = {"title": (semi, 21, w), "h2": (semi, 13, w), "h3": (semi, 11, w), "body": (ui, 10, "normal"),
-            "bodyb": (semi, 10, w), "small": (ui, 9, "normal"), "smallb": (semi, 9, w), "tiny": (semi, 8, w),
-            "big": (semi, 17, w), "code": (semi, 30, w), "mono": (semi, 15, w)}
-    for k, (fam, size, weight) in spec.items():
-        F[k] = tkfont.Font(root=root, family=fam, size=size, weight=weight)
-
-
-def fit_text(text, font, max_w):
-    if font.measure(text) <= max_w:
-        return text
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if font.measure(text[:mid] + "…") <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return text[:lo].rstrip() + "…"
-
-
 def ago(ts):
     if not ts:
         return ""
@@ -2829,1742 +3123,195 @@ def ago(ts):
     if s < 45:
         return "just now"
     if s < 3600:
-        m = max(1, s // 60)
-        return f"{m} min ago"
+        return f"{max(1, s // 60)} min ago"
     h = s // 3600
     return f"{h} hour{'s' if h > 1 else ''} ago"
 
 
-PLATFORM_ICON = {"Steam": "p_steam", "Epic Games": "p_epic", "GOG": "p_gog", "Battle.net": "p_battlenet",
-                 "Riot Games": "p_riot", "EA": "p_ea", "EA/Origin": "p_ea", "Ubisoft": "p_ubisoft",
-                 "Xbox": "p_xbox"}
+# ============================================================================
+# App state lives on one logic thread (Loop); the Tk window (View, below) only draws the snapshots
+# it's sent and turns clicks into Api calls.
+# ============================================================================
+class Loop:
+    """A tiny event loop with Tk's after() API, so the app logic runs on one thread."""
 
+    def __init__(self):
+        self._jobs = []            # heap of (when, seq, fn)
+        self._seq = 0
+        self._cv = threading.Condition()
+        self._cancelled = set()
 
-# ---------------------------------------------------------------- widgets
-class Button(tk.Canvas):
-    STYLES = {
-        # fill, hover, text, border
-        "primary": ("#ececee", "#ffffff", "#0c0c0e", None),
-        "secondary": ("#1a1a1e", "#242429", C["text"], C["line"]),
-        "accent": ("#8f4dff", "#a06bff", "#ffffff", None),
-        "ghost": (None, "#1c1c20", C["muted"], None),
-        "danger": ("#1a1a1e", "#2b1717", C["red"], C["line"]),
-    }
+    def after(self, ms, fn):
+        with self._cv:
+            self._seq += 1
+            import heapq
+            heapq.heappush(self._jobs, (time.monotonic() + ms / 1000, self._seq, fn))
+            self._cv.notify()
+            return self._seq
 
-    def __init__(self, parent, text, command=None, style="secondary", icon=None, height=36, bg=None, font=None):
-        self.bg = bg or parent["bg"]
-        super().__init__(parent, height=px(height), bg=self.bg, highlightthickness=0, cursor="hand2", bd=0)
-        self.text, self.command, self.style, self.icon_name = text, command, style, icon
-        self.font = font or F["bodyb"]
-        self.h = px(height)
-        self.enabled = True
-        self.loading = False
-        self._spin = 0
-        self._t = 0.0
-        self.anim = Anim(self)
-        self._layout()
-        self.bind("<Enter>", lambda e: self._hover(True))
-        self.bind("<Leave>", lambda e: self._hover(False))
-        self.bind("<ButtonPress-1>", lambda e: self._press(True))
-        self.bind("<ButtonRelease-1>", self._release)
+    def after_cancel(self, job):
+        with self._cv:
+            self._cancelled.add(job)
 
-    def _layout(self):
-        icon = ICON(self.icon_name) if self.icon_name else None
-        tw = self.font.measure(self.text) if self.text else 0
-        iw = (icon.width() if icon else 0) + (px(8) if icon and self.text else 0)
-        pad = px(16) if self.text else px(10)
-        self.w = pad * 2 + tw + iw
-        self.configure(width=self.w)
-        self._draw()
-
-    def _draw(self, scale=1.0):
-        self.delete("all")
-        fill, hover, fg, border = self.STYLES[self.style]
-        base = fill or self.bg
-        col = mix(base, hover, self._t)
-        if not self.enabled:
-            col, fg = mix(base, self.bg, 0.4), C["faint"] if self.style != "primary" else "#5a5a60"
-        inset = (1 - scale) * self.h / 2
-        round_rect(self, 1 + inset, 1 + inset, self.w - 1 - inset, self.h - 1 - inset, px(9),
-                   fill=col, outline=border or col)
-        icon = ICON(self.icon_name) if self.icon_name else None
-        tw = self.font.measure(self.text) if self.text else 0
-        iw = (icon.width() if icon else 0)
-        gap = px(8) if icon and self.text else 0
-        x = (self.w - (tw + iw + gap)) / 2
-        cy = self.h / 2
-        if self.loading:
-            r = px(7)
-            cx = x + iw / 2 if icon else x - px(4)
-            self.create_arc(cx - r, cy - r, cx + r, cy + r, start=self._spin, extent=270, style="arc",
-                            outline=fg, width=max(1, px(2)))
-        elif icon:
-            self.create_image(x + iw / 2, cy, image=icon)
-        if self.text:
-            self.create_text(x + iw + gap, cy, text=self.text, anchor="w", fill=fg, font=self.font)
-
-    def _hover(self, on):
-        if not self.enabled:
-            return
-        start = self._t
-        end = 1.0 if on else 0.0
-
-        def step(t):
-            self._t = start + (end - start) * t
-            self._draw()
-        self.anim.run("hover", 140, step)
-
-    def _press(self, down):
-        if self.enabled:
-            self._draw(0.96 if down else 1.0)
-
-    def _release(self, e):
-        self._draw()
-        if self.enabled and not self.loading and self.command and 0 <= e.x <= self.w and 0 <= e.y <= self.h:
-            self.command()
-
-    def set_text(self, text):
-        self.text = text
-        self._layout()
-
-    def set_enabled(self, on):
-        self.enabled = on
-        self.configure(cursor="hand2" if on else "arrow")
-        self._draw()
-
-    def set_loading(self, on):
-        self.loading = on
-        if on:
-            self._spinner()
-        else:
-            self._draw()
-
-    def _spinner(self):
-        if not self.loading:
-            return
-        self._spin = (self._spin - 12) % 360
-        try:
-            self._draw()
-            self.after(30, self._spinner)
-        except tk.TclError:
-            pass
-
-
-class Toggle(tk.Canvas):
-    def __init__(self, parent, value=False, command=None, bg=None):
-        self.bg = bg or parent["bg"]
-        super().__init__(parent, width=px(40), height=px(22), bg=self.bg, highlightthickness=0, cursor="hand2")
-        self.value, self.command = value, command
-        self.pos = 1.0 if value else 0.0
-        self.anim = Anim(self)
-        self._draw()
-        self.bind("<Button-1>", lambda e: self.toggle())
-
-    def _draw(self):
-        self.delete("all")
-        w, h = px(40), px(22)
-        track = mix("#3a3a41", "#22c55e", self.pos)
-        round_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=track, outline=track)
-        r = h / 2 - px(3)
-        cx = px(3) + r + (w - 2 * px(3) - 2 * r) * self.pos
-        self.create_oval(cx - r, h / 2 - r, cx + r, h / 2 + r, fill="#ffffff", outline="")
-
-    def set(self, value, animate=True):
-        self.value = value
-        start, end = self.pos, (1.0 if value else 0.0)
-
-        def step(t):
-            self.pos = start + (end - start) * t
-            self._draw()
-        if animate:
-            self.anim.run("knob", 220, step, ease=ease_out_expo)
-        else:
-            step(1)
-
-    def toggle(self):
-        self.set(not self.value)
-        if self.command:
-            self.command(self.value)
-
-
-class SearchBox(tk.Canvas):
-    def __init__(self, parent, placeholder, on_change, width=260):
-        super().__init__(parent, width=px(width), height=px(38), bg=parent["bg"], highlightthickness=0)
-        self.w, self.h = px(width), px(38)
-        self.placeholder, self.on_change = placeholder, on_change
-        self.var = tk.StringVar(value=placeholder)
-        self.empty = True
-        self.entry = tk.Entry(self, textvariable=self.var, bd=0, relief="flat", bg=C["input"], fg=C["dim"],
-                              insertbackground=C["text"], font=F["body"], highlightthickness=0)
-        self.focus_t = 0.0
-        self.anim = Anim(self)
-        self._draw()
-        self.create_window(px(38), self.h / 2, window=self.entry, anchor="w", width=self.w - px(48))
-        self.var.trace_add("write", lambda *a: None if self.empty else self.on_change(self.var.get()))
-        self.entry.bind("<FocusIn>", lambda e: self._focus(True))
-        self.entry.bind("<FocusOut>", lambda e: self._focus(False))
-        self.entry.bind("<Escape>", lambda e: (self.var.set(""), self.winfo_toplevel().focus_set()))
-        self.bind("<Button-1>", lambda e: self.entry.focus_set())
-
-    def value(self):
-        return "" if self.empty else self.var.get()
-
-    def _draw(self):
-        self.delete("all")
-        border = mix(C["line"], "#5b5b64", self.focus_t)
-        round_rect(self, 1, 1, self.w - 1, self.h - 1, px(10), fill=C["input"], outline=border)
-        icon = ICON("search")
-        if icon:
-            self.create_image(px(20), self.h / 2, image=icon)
-
-    def _focus(self, on):
-        if on and self.empty:
-            self.empty = False
-            self.var.set("")
-            self.entry.configure(fg=C["text"])
-        elif not on and not self.var.get():
-            self.empty = True
-            self.entry.configure(fg=C["dim"])
-            self.var.set(self.placeholder)
-        start, end = self.focus_t, (1.0 if on else 0.0)
-
-        def step(t):
-            self.focus_t = start + (end - start) * t
-            self._draw()
-        self.anim.run("focus", 160, step)
-
-
-class ListView(tk.Canvas):
-    """Canvas-drawn list/grid: only visible rows are drawn, with hover, smooth scrolling and a
-    staggered entrance animation. In grid mode each "row" holds several cards (see `layout`)."""
-
-    def __init__(self, parent, row_h, render, on_click, empty=None):
-        super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0)
-        self.row_h = px(row_h)
-        self.render, self.on_click, self.empty = render, on_click, empty
-        self.layout = None      # optional fn(items, width) -> rows
-        self.col_w = None       # grid: width of one card cell (for hover per card)
-        self.items, self.rows = [], []
-        self.drawn = set()
-        self.hover = None
-        self.hover_col = None
-        self.hl, self.hl_to = {}, {}   # hover level 0..1 per (row, col), eased towards hl_to
-        self._hl_job = None
-        self._hl_t = 0.0
-        self.anim = Anim(self)
-        self._target = 0
-        self._scrolling = False
-        self._resize_job = None
-        self._last_w = 0
-        self.bind("<Configure>", self._on_resize)
-        self.bind("<Motion>", self._on_motion)
-        self.bind("<Leave>", lambda e: self._set_hover(None, None))
-        self.bind("<Button-1>", self._on_button)
-        self.bind("<Enter>", lambda e: self._bind_wheel(True))
-        self.bind("<Leave>", lambda e: self._bind_wheel(False), add="+")
-
-    def _bind_wheel(self, on):
-        if on:
-            self.bind_all("<MouseWheel>", self._on_wheel)
-            self.bind_all("<Button-4>", lambda e: self._wheel(120))
-            self.bind_all("<Button-5>", lambda e: self._wheel(-120))
-        else:
-            self.unbind_all("<MouseWheel>")
-            self.unbind_all("<Button-4>")
-            self.unbind_all("<Button-5>")
-
-    def level(self, i, col=None):
-        """How hovered row `i` (card `col` in a grid) is right now, 0..1 - for smooth hover effects."""
-        return self.hl.get((i, col), 0.0)
-
-    def _hover_to(self, key, target):
-        if self.hl.get(key, 0.0) != target or key in self.hl_to:
-            self.hl_to[key] = target
-            if not self._hl_job:
-                self._hl_t = time.perf_counter()
-                self._hl_job = self.after(16, self._hover_step)
-
-    def _hover_step(self):
-        """Ease every changing hover level towards its target (~120 ms, frame-rate independent)."""
-        now = time.perf_counter()
-        a = 1 - math.exp(-(now - self._hl_t) / 0.045)
-        self._hl_t = now
-        rows = set()
-        for key, to in list(self.hl_to.items()):
-            cur = self.hl.get(key, 0.0)
-            cur = to if abs(to - cur) < 0.02 else cur + (to - cur) * a
-            if cur == to:
-                del self.hl_to[key]
-            if cur == 0.0:
-                self.hl.pop(key, None)
-            else:
-                self.hl[key] = cur
-            rows.add(key[0])
-        for i in rows:
-            self.redraw_row(i)
-        self.tag_raise("sb")
-        self._hl_job = self.after(16, self._hover_step) if self.hl_to else None
-
-    def set_rows(self, items, animate=True):
-        self.items = items
-        self.hl.clear()
-        self.hl_to.clear()
-        self.hover = self.hover_col = None
-        self._target = 0
-        self.yview_moveto(0)
-        self.redraw(animate=animate)
-
-    def content_h(self):
-        return len(self.rows) * self.row_h
-
-    def redraw(self, animate=False):
-        self.delete("all")
-        self.drawn.clear()
-        w = self.winfo_width()
-        if w < 10:
-            return
-        self._last_w = w
-        self.rows = self.layout(self.items, w - px(12)) if self.layout else self.items
-        if not self.rows:
-            self.configure(scrollregion=(0, 0, w, self.winfo_height()))
-            if self.empty:
-                self.empty(self, w, self.winfo_height())
-            return
-        total = max(self.content_h(), self.winfo_height())
-        self.configure(scrollregion=(0, 0, w, total))
-        self._target = min(self._target, max(0, self.content_h() - self.winfo_height()))
-        self._fill()
-        self._scrollbar()
-        if animate:
-            self._entrance()
-
-    def _range(self):
-        top, h = self.canvasy(0), self.winfo_height()
-        return max(0, int(top // self.row_h) - 1), min(len(self.rows), int((top + h) // self.row_h) + 2)
-
-    def _fill(self):
-        if not self.rows:
-            return
-        first, last = self._range()
-        rw = self._last_w - px(12)
-        for i in range(first, last):
-            if i not in self.drawn:
-                self.render(self, i, self.rows[i], i * self.row_h, rw, i == self.hover)
-                self.drawn.add(i)
-        for i in [i for i in self.drawn if i < first - 4 or i > last + 4]:
-            self.delete(f"r{i}")
-            self.drawn.discard(i)
-        self.tag_raise("sb")
-
-    def redraw_row(self, i):
-        if i in self.drawn and 0 <= i < len(self.rows):
-            self.delete(f"r{i}")
-            self.render(self, i, self.rows[i], i * self.row_h, self._last_w - px(12), i == self.hover)
-
-    def _entrance(self):
-        first, last = self._range()
-        visible = list(range(first, last))
-        off = px(14)
-        state = {i: off for i in visible}
-        for i in visible:
-            self.move(f"r{i}", 0, off)
-
-        def step(t):
-            el = t * (260 + 22 * len(visible))
-            for k, i in enumerate(visible):
-                lt = max(0.0, min(1.0, (el - k * 22) / 260))
-                want = off * (1 - ease_out_expo(lt))
-                d = want - state[i]
-                if d:
-                    self.move(f"r{i}", 0, d)
-                    state[i] = want
-        self.anim.run("enter", 260 + 22 * len(visible), step, ease=lambda t: t)
-
-    def _scrollbar(self):
-        self.delete("sb")
-        h = self.winfo_height()
-        total = self.content_h()
-        if total <= h:
-            return
-        y0 = self.canvasy(0)
-        th = max(px(30), h * h / total)
-        ty = y0 + (h - th) * (y0 / max(1, total - h))
-        x = self._last_w - px(5)
-        round_rect(self, x - px(2), ty + px(2), x + px(2), ty + th - px(2), px(2), fill="#3a3a41", outline="", tags="sb")
-
-    def _on_resize(self, e):
-        if abs(e.width - self._last_w) < 2 and self.rows:
-            self._fill()
-            self._scrollbar()
-            return
-        if self._resize_job:
-            self.after_cancel(self._resize_job)
-        self._resize_job = self.after(40, lambda: self.redraw())
-
-    def _index(self, y):
-        i = int(self.canvasy(y) // self.row_h)
-        return i if 0 <= i < len(self.rows) else None
-
-    def _col(self, x):
-        return int(x // self.col_w) if self.col_w else None
-
-    def _on_motion(self, e):
-        self._set_hover(self._index(e.y), self._col(e.x))
-
-    def _set_hover(self, i, col):
-        if i == self.hover and col == self.hover_col:
-            return
-        old = self.hover
-        if old is not None:
-            self._hover_to((old, self.hover_col), 0.0)
-        if i is not None:
-            self._hover_to((i, col), 1.0)
-        self.hover, self.hover_col = i, col
-        if old is not None and old != i:
-            self.redraw_row(old)
-        if i is not None:
-            self.redraw_row(i)
-        self._scrollbar()
-
-    def _on_button(self, e):
-        i = self._index(e.y)
-        if i is not None:
-            self.on_click(i, self.rows[i], e.x, self.canvasy(e.y) - i * self.row_h)
-
-    def _on_wheel(self, e):
-        self._wheel(e.delta)
-
-    def _wheel(self, delta):
-        h = self.winfo_height()
-        total = self.content_h()
-        if total <= h:
-            return
-        step = px(110) * (delta / 120)
-        self._target = max(0, min(total - h, self._target - step))
-        if not self._scrolling:
-            self._scrolling = True
-            self._smooth()
-
-    def _smooth(self):
-        total = max(self.content_h(), self.winfo_height())
-        cur = self.canvasy(0)
-        diff = self._target - cur
-        if abs(diff) < 1:
-            self.yview_moveto(self._target / total)
-            self._scrolling = False
-        else:
-            self.yview_moveto((cur + diff * 0.28) / total)
-            self.after(14, self._smooth)
-        self._fill()
-        self._scrollbar()
-
-
-class ScrollArea(tk.Frame):
-    """A vertically scrolling area (mouse wheel + a thin scrollbar) for pages taller than the window."""
-
-    def __init__(self, parent):
-        super().__init__(parent, bg=parent["bg"])
-        self.cv = tk.Canvas(self, bg=parent["bg"], highlightthickness=0, bd=0, yscrollincrement=px(24))
-        self.bar = tk.Canvas(self, width=px(8), bg=parent["bg"], highlightthickness=0, bd=0)
-        self.bar.pack(side="right", fill="y", padx=(0, px(6)))
-        self.cv.pack(side="left", fill="both", expand=True)
-        self.inner = tk.Frame(self.cv, bg=parent["bg"])
-        self.win = self.cv.create_window(0, 0, window=self.inner, anchor="nw")
-        self.tag = f"ScrollArea{id(self)}"
-        self.inner.bind("<Configure>", lambda e: self._update())
-        self.cv.bind("<Configure>", lambda e: (self.cv.itemconfigure(self.win, width=e.width), self._update()))
-        self.bind_class(self.tag, "<MouseWheel>", lambda e: self._wheel(e.delta))
-        self.bind_class(self.tag, "<Button-4>", lambda e: self._wheel(120))
-        self.bind_class(self.tag, "<Button-5>", lambda e: self._wheel(-120))
-        self.tag_tree()
-
-    def tag_tree(self, w=None):
-        """Let the mouse wheel scroll from anywhere inside (call again after adding widgets)."""
-        w = w or self
-        if self.tag not in w.bindtags():
-            w.bindtags((self.tag,) + w.bindtags())
-        for c in w.winfo_children():
-            self.tag_tree(c)
-
-    def _update(self):
-        h = self.inner.winfo_reqheight()
-        self.cv.configure(scrollregion=(0, 0, self.cv.winfo_width(), h))
-        if h <= self.cv.winfo_height():
-            self.cv.yview_moveto(0)
-        self._draw_bar()
-
-    def _wheel(self, delta):
-        if self.inner.winfo_reqheight() > self.cv.winfo_height():
-            self.cv.yview_scroll(-1 if delta > 0 else 1, "units")
-            self._draw_bar()
-        return "break"
-
-    def _draw_bar(self):
-        b = self.bar
-        b.delete("all")
-        top, bot = self.cv.yview()
-        if bot - top >= 0.999:
-            return
-        h = b.winfo_height()
-        round_rect(b, px(2), h * top, px(6), max(h * top + px(20), h * bot), px(2), fill="#3a3a41", outline="")
+    def run_forever(self, stop):
+        import heapq
+        while not stop.is_set():
+            with self._cv:
+                now = time.monotonic()
+                if not self._jobs or self._jobs[0][0] > now:
+                    self._cv.wait(min(1.0, self._jobs[0][0] - now) if self._jobs else 1.0)
+                    continue
+                _, seq, fn = heapq.heappop(self._jobs)
+                if seq in self._cancelled:
+                    self._cancelled.discard(seq)
+                    continue
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 class Toast:
-    def __init__(self, root):
-        self.root = root
-        self.cv = None
-        self.job = None
-        self.anim = Anim(root)
+    """Messages at the bottom of the window, with an optional action (e.g. Undo)."""
+
+    def __init__(self, ui):
+        self.ui = ui
+        self.actions = {}
+        self.n = 0
 
     def show(self, text, kind="ok", action=None, ms=3800):
-        self.hide(now=True)
-        icon = ICON({"ok": "ok", "warn": "warn", "error": "error", "info": "info", "game": "game"}.get(kind, "info"))
-        font = F["bodyb"]
-        tw = font.measure(text)
-        aw = F["bodyb"].measure(action[0]) + px(24) if action else 0
-        w = px(52) + tw + aw + px(18)
-        h = px(48)
-        cv = self.cv = tk.Canvas(self.root, width=w, height=h, bg=C["bg"], highlightthickness=0)
-        gradient_round(cv, 0, 0, w, h, px(12), "#232328", "#18181b")
-        round_rect(cv, 0, 0, w - 1, h - 1, px(12), outline="#34343a", fill="")
-        if icon:
-            cv.create_image(px(26), h / 2, image=icon)
-        cv.create_text(px(46), h / 2, text=text, anchor="w", fill=C["text"], font=font)
+        self.n += 1
         if action:
-            ax = px(46) + tw + px(16)
-            cv.create_text(ax + px(4), h / 2, text=action[0], anchor="w", fill=C["accent_hi"], font=F["bodyb"], tags="act")
-            cv.tag_bind("act", "<Button-1>", lambda e: (action[1](), self.hide()))
-            cv.tag_bind("act", "<Enter>", lambda e: cv.configure(cursor="hand2"))
-            cv.tag_bind("act", "<Leave>", lambda e: cv.configure(cursor=""))
+            self.actions = {self.n: action[1]}   # only the newest toast's action can still run
+        self.ui.push("toast", {"id": self.n, "text": text, "kind": kind, "action": action[0] if action else None, "ms": ms})
 
-        def step(t):
-            cv.place(relx=1.0, rely=1.0, x=-px(22), y=-px(22) + px(30) * (1 - t), anchor="se")
-        self.anim.run("toast", 420, step, ease=lambda t: ease_out_back(t, 1.1))
-        self.job = self.root.after(ms, self.hide)
+    def run(self, tid):
+        fn = self.actions.pop(tid, None)
+        if fn:
+            fn()
 
-    def hide(self, now=False):
-        if self.job:
-            self.root.after_cancel(self.job)
-            self.job = None
-        cv = self.cv
-        if not cv:
-            return
-        self.cv = None
-        if now:
-            cv.destroy()
-            return
 
-        def step(t):
-            cv.place(relx=1.0, rely=1.0, x=-px(22), y=-px(22) + px(60) * t, anchor="se")
-        self.anim.run("toast_out", 180, step, done=cv.destroy, ease=lambda t: t * t * t)
+class UI:
+    """Sends state to the window. Safe from any thread: messages queue up until the View takes them."""
 
+    def __init__(self):
+        self.view = None
 
-# ---------------------------------------------------------------- sidebar
-class Sidebar(tk.Canvas):
-    NAV = [("library", "Library", "library"), ("hidden", "Hidden games", "hidden"), ("twitch", "Twitch", "twitch_nav")]
-    W = 236
+    def push(self, kind, data=None):
+        if self.view:
+            self.view.push(kind, data)
 
-    def __init__(self, parent, app):
-        super().__init__(parent, width=px(self.W), bg=C["side_bot"], highlightthickness=0, bd=0)
-        self.app = app
-        self.active = "library"
-        self.hover = None
-        self.ind_y = None
-        self.knob = 1.0 if app.settings["detection"] else 0.0
-        self.pulse = 0.0
-        self.anim = Anim(self)
-        self._job = None
-        self.bind("<Configure>", lambda e: self._schedule())
-        self.bind("<Motion>", self._motion)
-        self.bind("<Leave>", lambda e: self._set_hover(None))
-        self.bind("<Button-1>", self._click)
-        self._pulse_loop()
 
-    def _schedule(self):
-        if self._job:
-            self.after_cancel(self._job)
-        self._job = self.after(30, self.draw)
+ALLOWED_LINKS = ("https://www.twitch.tv/", "https://twitch.tv/", "https://github.com/", "https://www.instagram.com/")
 
-    def nav_y(self, i):
-        return px(112) + i * px(44)
 
-    def draw(self):
-        self._job = None
-        self.delete("all")
-        w, h = px(self.W), self.winfo_height()
-        band = max(2, px(4))
-        for y in range(0, h, band):
-            self.create_rectangle(0, y, w, y + band, fill=mix(C["side_top"], C["side_bot"], y / max(1, h)), outline="")
-        self.create_line(w - 1, 0, w - 1, h, fill="#1f1f23")
-        # logo
-        x0, y0, s = px(22), px(26), px(42)
-        gradient_round(self, x0, y0, x0 + s, y0 + s, px(12), "#4a4a52", "#1d1d21")
-        logo = ICON("logo")
-        if logo:
-            self.create_image(x0 + s / 2, y0 + s / 2, image=logo)
-        self.create_text(x0 + s + px(14), y0 + px(13), text="Game Changer", anchor="w", fill=C["text"], font=F["h3"])
-        self.create_text(x0 + s + px(14), y0 + px(31), text="for Twitch", anchor="w", fill=C["dim"], font=F["small"])
-        self.create_text(px(24), px(96), text="MENU", anchor="w", fill=C["faint"], font=F["tiny"])
-        self._draw_nav()
-        self._draw_bottom()
+class Api:
+    """What the window may call. Every method only posts work to the logic thread, or answers
+    right away from values that don't change (validation)."""
 
-    def _draw_nav(self):
-        self.delete("nav")
-        w = px(self.W)
-        idx = [k for k, _, _ in self.NAV].index(self.active)
-        if self.ind_y is None:
-            self.ind_y = self.nav_y(idx)
-        y = self.ind_y
-        round_rect(self, px(12), y, w - px(12), y + px(38), px(10), fill="#26262b", outline="", tags="nav")
-        round_rect(self, px(12), y + px(10), px(15), y + px(28), px(2), fill=C["text"], outline="", tags="nav")
-        for i, (key, label, icon) in enumerate(self.NAV):
-            ny = self.nav_y(i)
-            on = key == self.active
-            if self.hover == i and not on:
-                round_rect(self, px(12), ny, w - px(12), ny + px(38), px(10), fill="#1d1d21", outline="", tags="nav")
-            img = ICON(icon + ("_on" if on else ""))
-            if img:
-                self.create_image(px(38), ny + px(19), image=img, tags="nav")
-            self.create_text(px(58), ny + px(19), text=label, anchor="w", font=F["bodyb"] if on else F["body"],
-                             fill=C["text"] if on else C["muted"], tags="nav")
-            badge = self.app.nav_badge(key)
-            if badge:
-                bw = F["tiny"].measure(badge) + px(14)
-                round_rect(self, w - px(24) - bw, ny + px(10), w - px(24), ny + px(28), px(9),
-                           fill="#2c2c32", outline="", tags="nav")
-                self.create_text(w - px(24) - bw / 2, ny + px(19), text=badge, fill=C["muted"], font=F["tiny"], tags="nav")
+    def __init__(self, app):
+        self._app = app
 
-    def _draw_bottom(self):
-        self.delete("bottom")
-        w, h = px(self.W), self.winfo_height()
-        on = self.app.settings["detection"]
-        y0 = h - px(158)
-        gradient_round(self, px(12), y0, w - px(12), y0 + px(96), px(12), "#202025", "#161619", tags="bottom")
-        round_rect(self, px(12), y0, w - px(12), y0 + px(96), px(12), fill="", outline="#2a2a30", tags="bottom")
-        self.create_text(px(26), y0 + px(22), text="Game detection", anchor="w", fill=C["text"], font=F["bodyb"], tags="bottom")
-        # toggle switch
-        tw, th = px(40), px(22)
-        tx, ty = w - px(26) - tw, y0 + px(11)
-        track = mix("#3a3a41", "#22c55e", self.knob)
-        round_rect(self, tx, ty, tx + tw, ty + th, th / 2, fill=track, outline=track, tags=("bottom", "toggle"))
-        r = th / 2 - px(3)
-        cx = tx + px(3) + r + (tw - 2 * px(3) - 2 * r) * self.knob
-        self.create_oval(cx - r, ty + th / 2 - r, cx + r, ty + th / 2 + r, fill="#ffffff", outline="", tags=("bottom", "toggle"))
-        # status line with pulsing dot
-        dy = y0 + px(52)
-        dot = C["green"] if on else C["faint"]
-        self.create_oval(px(26), dy - px(4), px(34), dy + px(4), fill=dot, outline="", tags=("bottom", "dot"))
-        status = "On - watching for games" if on else "Off - nothing is tracked"
-        self.create_text(px(44), dy, text=status, anchor="w", fill=C["muted"], font=F["small"], tags="bottom")
-        playing = self.app.monitor.current if on else None
-        sub = f"Playing {playing}" if playing else ("Uses almost no CPU" if on else "Turn on to auto-switch")
-        self.create_text(px(26), dy + px(22), text=fit_text(sub, F["small"], w - px(56)), anchor="w",
-                         fill=C["dim"], font=F["small"], tags="bottom")
-        # version / update
-        vy = h - px(34)
-        self.create_text(px(24), vy, text=f"v{APP_VERSION}", anchor="w", fill=C["faint"], font=F["small"], tags="bottom")
-        upd = self.app.update_info
-        if upd and upd.get("available"):
-            img = ICON("update")
-            tx = w - px(24)
-            t = self.create_text(tx, vy, text="Update ready", anchor="e", fill=C["green"], font=F["smallb"], tags=("bottom", "upd"))
-            if img:
-                bx = self.bbox(t)
-                self.create_image(bx[0] - px(10), vy, image=img, tags=("bottom", "upd"))
-        else:
-            self.create_text(w - px(24), vy, text="Check for updates", anchor="e", fill=C["dim"],
-                             font=F["small"], tags=("bottom", "upd"))
+    def _do(self, fn, *args):
+        self._app.post("call", lambda: fn(*args))
 
-    def _pulse_loop(self):
-        # gentle "live" pulse around the detection dot (~11 fps). It moves one oval instead of
-        # re-creating it, and while the window is hidden or detection is off it checks once a second.
-        if self.app.settings["detection"] and self.app.visible and self.winfo_height() > px(200):
-            self.pulse = (self.pulse + 0.04) % 1.0
-            dy = self.winfo_height() - px(158) + px(52)
-            pr = px(4) + px(6) * self.pulse
-            box = (px(30) - pr, dy - pr, px(30) + pr, dy + pr)
-            item = self.find_withtag("pulse")
-            if item:
-                self.coords(item[0], *box)
-                self.itemconfigure(item[0], fill=mix("#1f6f4a", "#1b1b1f", self.pulse))
-            else:
-                self.create_oval(*box, outline="", fill=mix("#1f6f4a", "#1b1b1f", self.pulse), tags=("bottom", "pulse"))
-                self.tag_raise("dot")
-            self.after(90, self._pulse_loop)
-            return
-        if self.find_withtag("pulse"):
-            self.delete("pulse")
-        self.after(1000, self._pulse_loop)
+    def request_art(self, kind, key):
+        app = self._app
+        self._do(lambda: app.ui.push("art_path", (kind, key, app.art_path(kind, key))))
 
-    def set_active(self, key):
-        if key == self.active:
-            return
-        idx = [k for k, _, _ in self.NAV].index(key)
-        self.active = key
-        start, end = self.ind_y or self.nav_y(idx), self.nav_y(idx)
+    def set_setting(self, key, value):
+        if key == "fixed_title":
+            value = str(value or "").strip()
+            if len(value) > TITLE_MAX:
+                return {"error": f"The title can be up to {TITLE_MAX} characters (it has {len(value)})."}
+        if key in ("back_to_chatting", "live_only", "notifications", "view", "chat_anim", "fixed_title") + EXTRAS:
+            self._do(self._app.set_setting_ui, key, value)
+        return {"ok": True}
 
-        def step(t):
-            self.ind_y = start + (end - start) * t
-            self._draw_nav()
-        self.anim.run("ind", 340, step, ease=ease_out_back)
+    def set_detection(self, on):
+        self._do(self._app.set_detection, bool(on))
 
-    def animate_toggle(self, on):
-        start, end = self.knob, (1.0 if on else 0.0)
+    def scan(self):
+        self._do(self._app.scan)
 
-        def step(t):
-            self.knob = start + (end - start) * t
-            self._draw_bottom()
-        self.anim.run("knob", 240, step, ease=ease_out_expo)
+    def play(self, key):
+        self._do(self._app.with_game, key, self._app.play_game)
 
-    def _nav_at(self, x, y):
-        for i in range(len(self.NAV)):
-            ny = self.nav_y(i)
-            if px(12) <= x <= px(self.W) - px(12) and ny <= y <= ny + px(38):
-                return i
-        return None
+    def hide(self, key):
+        self._do(self._app.with_game, key, self._app.hide_game)
 
-    def _motion(self, e):
-        i = self._nav_at(e.x, e.y)
-        self._set_hover(i)
-        hit = set(self.find_overlapping(e.x, e.y, e.x, e.y))
-        over = i is not None or bool(hit & (set(self.find_withtag("toggle")) | set(self.find_withtag("upd"))))
-        self.configure(cursor="hand2" if over else "")
+    def restore(self, name):
+        self._do(self._app.restore_game, str(name))
 
-    def _set_hover(self, i):
-        if i != self.hover:
-            self.hover = i
-            self._draw_nav()
+    def save_profile(self, key, title, tags):
+        """Validated here, answered right away so the form can show the error."""
+        prof, err = validate_profile(str(title or ""), str(tags or ""))
+        if err:
+            return {"error": err}
+        self._do(self._app.with_game, key, lambda g: self._app.set_profile(g, prof))
+        return {"ok": True}
 
-    def _click(self, e):
-        i = self._nav_at(e.x, e.y)
-        if i is not None:
-            self.app.show_page(self.NAV[i][0])
-            return
-        hit = set(self.find_overlapping(e.x - 2, e.y - 2, e.x + 2, e.y + 2))
-        if hit & set(self.find_withtag("toggle")):
-            self.app.set_detection(not self.app.settings["detection"])
-        elif hit & set(self.find_withtag("upd")):
-            self.app.on_update_click()
+    def clear_profile(self, key):
+        self._do(self._app.with_game, key, lambda g: self._app.set_profile(g, None))
 
+    def add_game(self, name, folder):
+        name, folder = clean_name(str(name or "")), str(folder or "")
+        if not folder or not os.path.isdir(folder):
+            return {"error": "Choose the folder the game is installed in"}
+        if not is_specific_dir(folder):
+            return {"error": "That folder is too general (it holds many programs). Pick the game's own folder"}
+        if not name:
+            return {"error": "Type the game's name"}
+        self._do(self._app.add_manual_game, name, folder)
+        return {"ok": True}
 
-# ---------------------------------------------------------------- pages
-class Page(tk.Frame):
-    def __init__(self, parent, app, title, subtitle=""):
-        super().__init__(parent, bg=C["bg"])
-        self.app = app
-        head = tk.Frame(self, bg=C["bg"])
-        head.pack(fill="x", padx=px(32), pady=(px(28), px(16)))
-        self.head = head
-        left = tk.Frame(head, bg=C["bg"])
-        left.pack(side="left", fill="x", expand=True)
-        tk.Label(left, text=title, font=F["title"], bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        self.subtitle = tk.Label(left, text=subtitle, font=F["body"], bg=C["bg"], fg=C["dim"])
-        self.subtitle.pack(anchor="w", pady=(px(2), 0))
-        self.actions = tk.Frame(head, bg=C["bg"])
-        self.actions.pack(side="right")
-
-    def on_show(self):
-        pass
-
-
-class LibraryPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app, "Library")
-        self.add_btn = Button(self.actions, "Add game", app.add_game_dialog, icon="plus")
-        self.add_btn.pack(side="left", padx=(0, px(10)))
-        self.scan_btn = Button(self.actions, "Scan for games", app.scan, style="primary", icon="scan")
-        self.scan_btn.pack(side="left")
-
-        self.card = tk.Canvas(self, height=px(104), bg=C["bg"], highlightthickness=0)
-        self.card.pack(fill="x", padx=px(32))
-        self.card.bind("<Configure>", lambda e: self.draw_card())
-        self.glow = 0.0
-        self.anim = Anim(self)
-
-        bar = tk.Frame(self, bg=C["bg"])
-        bar.pack(fill="x", padx=px(32), pady=(px(20), px(12)))
-        self.search = SearchBox(bar, "Search your games", lambda v: self.apply_filter())
-        self.search.pack(side="left")
-        self.view_toggle = tk.Canvas(bar, width=px(78), height=px(38), bg=C["bg"], highlightthickness=0, cursor="hand2")
-        self.view_toggle.pack(side="right", padx=(px(10), 0))
-        self.view_toggle.bind("<Button-1>", lambda e: self.set_view("list" if e.x < px(39) else "grid"))
-        self.chips = tk.Canvas(bar, height=px(38), bg=C["bg"], highlightthickness=0)
-        self.chips.pack(side="left", fill="x", expand=True, padx=(px(14), 0))
-        self.chips.bind("<Configure>", lambda e: self.draw_chips())
-        self.chips.bind("<Button-1>", self._chip_click)
-        self.chips.bind("<Motion>", self._chip_motion)
-        self.chips.bind("<Leave>", lambda e: self._chip_hover(None))
-        self.platform = "All"
-        self.chip_hover = None
-        self.chip_boxes = []
-        self.overflow = []
-
-        self.list = ListView(self, 64, self.render_row, self.row_click, empty=self.render_empty)
-        self.list.pack(fill="both", expand=True, padx=(px(32), px(20)), pady=(0, px(16)))
-        self.filtered = []
-        self.grid_cell = px(self.CARD_W + self.CARD_GAP)
-        self.set_view(app.settings.get("view", "list"), initial=True)
-
-    # -- list / grid switch
-    CARD_W, CARD_H, CARD_GAP, NAME_H = 150, 200, 18, 54
-
-    def draw_view_toggle(self):
-        cv = self.view_toggle
-        cv.delete("all")
-        w, h = px(78), px(38)
-        round_rect(cv, 1, 1, w - 1, h - 1, px(10), fill=C["input"], outline=C["line"])
-        for k, (mode, icon) in enumerate((("list", "view_list"), ("grid", "view_grid"))):
-            x0 = px(4) + k * px(35)
-            on = self.view == mode
-            if on:
-                round_rect(cv, x0, px(4), x0 + px(35), h - px(4), px(8), fill="#2a2a30", outline="")
-            img = ICON(icon + ("_on" if on else ""))
-            if img:
-                cv.create_image(x0 + px(17.5), h / 2, image=img)
-
-    def set_view(self, mode, initial=False):
-        if not initial and mode == self.view:
-            return
-        self.view = mode
-        if not initial:
-            self.app.set_setting("view", mode)
-        lv = self.list
-        if mode == "grid":
-            lv.row_h = px(self.CARD_H + self.NAME_H + self.CARD_GAP + 4)
-            lv.col_w = px(self.CARD_W + self.CARD_GAP)
-            lv.layout = self.grid_layout
-            lv.render = self.render_grid_row
-        else:
-            lv.row_h = px(64)
-            lv.col_w = None
-            lv.layout = None
-            lv.render = self.render_row
-        self.draw_view_toggle()
-        if not initial:
-            self.apply_filter()
-
-    def grid_layout(self, items, width):
-        """As many cards per row as fit; spare space is spread evenly between them."""
-        cw, gap = px(self.CARD_W), px(self.CARD_GAP)
-        cols = max(1, int((width + gap) // (cw + gap)))
-        self.grid_cell = (width - cw) / (cols - 1) if cols > 1 else cw + gap
-        self.list.col_w = self.grid_cell
-        return [items[i:i + cols] for i in range(0, len(items), cols)]
-
-    def render_grid_row(self, cv, i, games, y, w, hover):
-        tag = f"r{i}"
-        cw, ch = px(self.CARD_W), px(self.CARD_H)
-        cell = self.grid_cell
-        for c, g in enumerate(games):
-            hov = hover and self.list.hover_col == c
-            lift = self.list.level(i, c)
-            x = c * cell
-            top = y + px(4) - px(4) * lift
-            img = self.app.art.get("cover", g)
-            if img:
-                cv.create_image(x, top, image=img, anchor="nw", tags=tag)
-                mask_corners(cv, x, top, x + cw, top + ch, px(12), C["bg"], tag)
-            else:
-                self._fallback_cover(cv, g, x, top, cw, ch, tag)
-            round_rect(cv, x, top, x + cw, top + ch, px(12), fill="", outline=mix("#26262b", "#7a7a84", lift), tags=tag)
-            if g.name in self.app.running_names:
-                pw = F["tiny"].measure("PLAYING") + px(26)
-                round_rect(cv, x + px(8), top + px(8), x + px(8) + pw, top + px(30), px(11), fill="#0f2a1e", outline="#1f6f4a", tags=tag)
-                cv.create_oval(x + px(15), top + px(16), x + px(21), top + px(22), fill=C["green"], outline="", tags=tag)
-                cv.create_text(x + px(26), top + px(19), text="PLAYING", anchor="w", fill=C["green"], font=F["tiny"], tags=tag)
-            if hov:
-                bx, by = x + cw - px(22), top + px(22)
-                cv.create_oval(bx - px(15), by - px(15), bx + px(15), by + px(15), fill="#0c0c0e", outline="#3a3a41", tags=tag)
-                hide = ICON("hide_row_hover")
-                if hide:
-                    cv.create_image(bx, by, image=hide, tags=tag)
-                ex = bx - px(34)
-                cv.create_oval(ex - px(15), by - px(15), ex + px(15), by + px(15), fill="#0c0c0e", outline="#3a3a41", tags=tag)
-                draw_pencil(cv, ex, by, tag)
-                if g.name not in self.app.running_names:
-                    pcx, pcy, pr = x + cw / 2, top + ch / 2, px(25)
-                    cv.create_oval(pcx - pr, pcy - pr, pcx + pr, pcy + pr, fill="#ececee", outline="", tags=tag)
-                    draw_play(cv, pcx, pcy, px(16), tag, color="#0c0c0e")
-            cv.create_text(x + px(2), top + ch + px(17), text=fit_text(g.name, F["bodyb"], cw - px(4)), anchor="w",
-                           fill=C["text"], font=F["bodyb"], tags=tag)
-            ix = x + px(2)
-            for p in (g.platforms or ["Other"])[:5]:
-                if p == "Other":
-                    cv.create_text(ix, top + ch + px(38), text="Added by you", anchor="w", fill=C["dim"], font=F["tiny"], tags=tag)
-                    ix += F["tiny"].measure("Added by you") + px(8)
-                    continue
-                icon = ICON(PLATFORM_ICON.get(p, "p_other"))
-                if icon:
-                    cv.create_image(ix + icon.width() / 2, top + ch + px(38), image=icon, tags=tag)
-                    ix += icon.width() + px(8)
-
-    COVER_TONES = [("#3a3a42", "#121215"), ("#34363e", "#111214"), ("#3c383c", "#141214"),
-                   ("#363a3e", "#121416"), ("#3b3b3b", "#131313"), ("#38363f", "#131217")]
-
-    def _fallback_cover(self, cv, g, x, top, cw, ch, tag):
-        """A tidy generated cover for games without art."""
-        a, b = self.COVER_TONES[zlib.crc32(g.name.encode()) % len(self.COVER_TONES)]
-        gradient_round(cv, x, top, x + cw, top + ch, px(12), a, b, tags=tag, step=max(2, px(3)))
-        mask_corners(cv, x, top, x + cw, top + ch, px(12), C["bg"], tag)  # same clean corners as real covers
-        letter = next((ch_ for ch_ in g.name if ch_.isalnum()), "?").upper()
-        cv.create_text(x + cw / 2, top + ch / 2 - px(18), text=letter, fill="#62626b", font=F["code"], tags=tag)
-        name = g.name if len(g.name) <= 38 else g.name[:36].rstrip() + "…"
-        cv.create_text(x + cw / 2, top + ch - px(36), text=name, width=cw - px(20), justify="center",
-                       fill=C["muted"], font=F["smallb"], tags=tag)
-
-    # -- "get started" checklist (shown until Twitch, games and detection are all set up)
-    def draw_setup(self, cv, w, h):
-        app = self.app
-        gradient_round(cv, 0, 0, w, h, px(16), "#221d2b", "#131316")
-        round_rect(cv, 0, 0, w - 1, h - 1, px(16), fill="", outline="#2f2840")
-        cv.create_text(px(24), h / 2 - px(13), text="GET STARTED", anchor="w", fill=C["accent_hi"], font=F["tiny"])
-        cv.create_text(px(24), h / 2 + px(9), text="3 quick steps", anchor="w", fill=C["text"], font=F["h2"])
-        n = len(app.games)
-        steps = [
-            (app.twitch.connected, "Connect Twitch",
-             f"Signed in as {app.twitch.login}" if app.twitch.connected else "Approve once on twitch.tv",
-             "Connect", app.start_connect),
-            (bool(n), "Find your games",
-             f"{n} game{'s' if n != 1 else ''} in your library" if n else ("Scanning…" if app.scanning else "Scan this PC - takes seconds"),
-             None if app.scanning else "Scan", app.scan),
-            (app.settings["detection"], "Turn on detection",
-             "Watching for games" if app.settings["detection"] else "Switches your category for you",
-             "Turn on", lambda: app.set_detection(True)),
-        ]
-        x0 = px(176)
-        cw = (w - x0 - px(12)) / 3
-        next_done = False
-        for i, (done, title, sub, action, fn) in enumerate(steps):
-            x = x0 + i * cw
-            cv.create_line(x - px(10), px(24), x - px(10), h - px(24), fill="#2a2a30")
-            cy = h / 2 - px(26)
-            r = px(11)
-            if done:
-                cv.create_oval(x + px(6), cy - r, x + px(6) + 2 * r, cy + r, fill=C["green"], outline="")
-                img = ICON("check_dark")
-                if img:
-                    cv.create_image(x + px(6) + r, cy, image=img)
-            else:
-                cv.create_oval(x + px(6), cy - r, x + px(6) + 2 * r, cy + r, fill="", outline="#4a4a52", width=max(1, px(1.5)))
-                cv.create_text(x + px(6) + r, cy, text=str(i + 1), fill=C["muted"], font=F["smallb"])
-            tx = x + px(6) + 2 * r + px(10)
-            cv.create_text(tx, cy, text=title, anchor="w", fill=C["text"] if not done else C["muted"], font=F["h3"])
-            cv.create_text(tx, cy + px(21), text=fit_text(sub, F["small"], cw - (tx - x) - px(10)), anchor="w",
-                           fill=C["green"] if done else C["dim"], font=F["small"])
-            if not done and action and not next_done:  # one clear "do this next" button
-                next_done = True
-                tag = f"act{i}"
-                bw = F["smallb"].measure(action) + px(26)
-                by = cy + px(52)
-                round_rect(cv, tx, by - px(13), tx + bw, by + px(13), px(13), fill="#ececee", outline="", tags=tag)
-                cv.create_text(tx + bw / 2, by, text=action, fill="#0c0c0e", font=F["smallb"], tags=tag)
-                cv.tag_bind(tag, "<Button-1>", lambda e, f=fn: f())
-                cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
-                cv.tag_bind(tag, "<Leave>", lambda e: cv.configure(cursor=""))
-
-    # -- now playing card
-    def draw_card(self):
-        cv = self.card
-        cv.delete("all")
-        app = self.app
-        h = px(104) if app.setup_complete() else px(128)
-        if int(cv.cget("height")) != h:
-            cv.configure(height=h)
-        w = cv.winfo_width()
-        if w < 50:
-            return
-        if not app.setup_complete():
-            self.draw_setup(cv, w, h)
-            return
-        gradient_round(cv, 0, 0, w, h, px(16), C["card_top"], C["card_bot"])
-        border = mix("#2a2a30", "#22c55e", self.glow)
-        round_rect(cv, 0, 0, w - 1, h - 1, px(16), fill="", outline=border, width=max(1, px(1.5 if self.glow else 1)))
-        game = app.monitor.current if app.settings["detection"] else None
-        # icon tile
-        tx, ty, ts = px(22), (h - px(56)) / 2, px(56)
-        tile_top, tile_bot = ("#2f6b51", "#173528") if game else ("#33333a", "#1d1d21")
-        gradient_round(cv, tx, ty, tx + ts, ty + ts, px(14), tile_top, tile_bot)
-        gobj = next((g for g in app.games if g.name == game), None) if game else None
-        img = (app.art.get("icon", gobj) if gobj else None) or ICON("game" if game else ("chat" if app.settings["detection"] else "game_dim"))
-        if img:
-            cv.create_image(tx + ts / 2, ty + ts / 2, image=img)
-        x = tx + ts + px(18)
-        if not app.settings["detection"]:
-            label, title, title_col = "GAME DETECTION IS OFF", "Turn it on to switch categories automatically", C["muted"]
-        elif game:
-            label, title, title_col = "NOW PLAYING", game, C["text"]
-        else:
-            label, title, title_col = "NOW PLAYING", "No game running", C["muted"]
-        right_w = px(270)
-        cv.create_text(x, h / 2 - px(14), text=label, anchor="w", fill=C["green"] if game else C["dim"], font=F["tiny"])
-        cv.create_text(x, h / 2 + px(9), text=fit_text(title, F["big"], w - x - right_w - px(20)), anchor="w",
-                       fill=title_col, font=F["big"])
-        # right side: Twitch category
-        rx = w - right_w
-        cv.create_line(rx - px(18), px(22), rx - px(18), h - px(22), fill="#2a2a30")
-        cv.create_text(rx, h / 2 - px(20), text="TWITCH CATEGORY", anchor="w", fill=C["dim"], font=F["tiny"])
-        st = app.category_status
-        tw = ICON("twitch_btn")
-        cat_text = st.get("name") or "Unknown"
-        if not app.twitch.connected:
-            cat_text, sub, sub_col = "Not connected", "Open the Twitch tab to connect", C["amber"]
-        elif app.live_wait and app.settings.get("live_only"):
-            sub = "Waiting for you to go live" if app.live_wait == "offline" else "Can't check if you're live - retrying"
-            sub_col = C["amber"]
-        elif st.get("busy"):
-            sub, sub_col = "Updating…", C["accent_hi"]
-        elif st.get("error"):
-            sub, sub_col = st["error"], C["red"]
-        elif st.get("kept"):
-            sub, sub_col = "You picked this on Twitch - left as is", C["dim"]
-        else:
-            sub = f"Updated {ago(st['at'])}" if st.get("at") else "Will change when a game starts"
-            sub_col = C["dim"]
-        ix = rx
-        if tw:
-            cv.create_image(rx + tw.width() / 2, h / 2 + px(2), image=tw)
-            ix = rx + tw.width() + px(8)
-        cv.create_text(ix, h / 2 + px(2), text=fit_text(cat_text, F["h3"], right_w - px(40)), anchor="w",
-                       fill=C["text"] if app.twitch.connected else C["muted"], font=F["h3"])
-        cv.create_text(rx, h / 2 + px(24), text=fit_text(sub, F["small"], right_w - px(20)), anchor="w",
-                       fill=sub_col, font=F["small"])
-
-    def flash_card(self):
-        def step(t):
-            self.glow = math.sin(t * math.pi * 3) ** 2 * (1 - t) + (1 - t) * 0.2
-            self.draw_card()
-        self.anim.run("glow", 1600, step, done=lambda: (setattr(self, "glow", 0.0), self.draw_card()), ease=lambda t: t)
-
-    # -- platform chips
-    def draw_chips(self):
-        cv = self.chips
-        cv.delete("all")
-        counts = {}
-        for g in self.app.games:
-            for p in g.platforms:
-                counts[p] = counts.get(p, 0) + 1
-        items = [("All", len(self.app.games))] + sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        if self.platform not in dict(items):
-            self.platform = "All"
-        h, gap, avail = px(38), px(8), cv.winfo_width()
-
-        def chip_w(name, n):
-            icon = None if name in ("All", "+") else ICON(PLATFORM_ICON.get(name, "p_other"))
-            label = f"+{n} more" if name == "+" else f"{name}  {n}"
-            return F["smallb"].measure(label) + px(24) + (icon.width() + px(6) if icon else 0)
-
-        widths = [chip_w(*it) for it in items]
-        shown = len(items)
-        while shown > 1 and sum(widths[:shown]) + gap * shown + (chip_w("+", len(items) - shown) if shown < len(items) else 0) > avail:
-            shown -= 1
-        visible, self.overflow = items[:shown], items[shown:]
-        if any(n == self.platform for n, _ in self.overflow) and len(visible) > 1:  # keep the selected chip visible
-            sel = next(it for it in self.overflow if it[0] == self.platform)
-            self.overflow = [visible[-1]] + [it for it in self.overflow if it is not sel]
-            visible = visible[:-1] + [sel]
-        if self.overflow:
-            visible.append(("+", len(self.overflow)))
-        x = 0
-        self.chip_boxes = []
-        for name, n in visible:
-            on = name == self.platform
-            icon = None if name in ("All", "+") else ICON(PLATFORM_ICON.get(name, "p_other"))
-            label = f"+{n} more" if name == "+" else ("Added by you" if name == "Other" else name) + f"  {n}"
-            w = F["smallb"].measure(label) + px(24) + (icon.width() + px(6) if icon else 0)
-            fill = "#ececee" if on else ("#26262b" if self.chip_hover == name else C["input"])
-            round_rect(cv, x, px(3), x + w, h - px(3), (h - px(6)) / 2, fill=fill, outline=fill if on else C["line"])
-            cx = x + px(12)
-            if icon:
-                if on:  # dark disc so the white logo stays visible on the light chip
-                    cv.create_oval(cx - px(2), h / 2 - icon.height() / 2 - px(2), cx + icon.width() + px(2),
-                                   h / 2 + icon.height() / 2 + px(2), fill="#0c0c0e", outline="")
-                cv.create_image(cx + icon.width() / 2, h / 2, image=icon)
-                cx += icon.width() + px(6)
-            cv.create_text(cx, h / 2, text=label, anchor="w", font=F["smallb"], fill="#0c0c0e" if on else C["muted"])
-            self.chip_boxes.append((x, x + w, name))
-            x += w + gap
-
-    def _chip_at(self, x):
-        return next((n for a, b, n in self.chip_boxes if a <= x <= b), None)
-
-    def _chip_motion(self, e):
-        self._chip_hover(self._chip_at(e.x))
-
-    def _chip_hover(self, name):
-        if name != self.chip_hover:
-            self.chip_hover = name
-            self.chips.configure(cursor="hand2" if name else "")
-            self.draw_chips()
-
-    def _chip_click(self, e):
-        name = self._chip_at(e.x)
-        if name == "+":
-            menu = tk.Menu(self, tearoff=0, bg=C["input"], fg=C["text"], activebackground="#2a2a30",
-                           activeforeground=C["text"], bd=0, relief="flat", font=F["body"])
-            for pname, n in self.overflow:
-                label = "Added by you" if pname == "Other" else pname
-                menu.add_command(label=f"{label}   {n}", command=lambda p=pname: self._select_platform(p))
-            x0 = next(a for a, b, n in self.chip_boxes if n == "+")
-            menu.tk_popup(self.chips.winfo_rootx() + x0, self.chips.winfo_rooty() + px(40))
-        elif name:
-            self._select_platform(name)
-
-    def _select_platform(self, name):
-        if name != self.platform:
-            self.platform = name
-            self.draw_chips()
-            self.apply_filter()
-
-    # -- list
-    def apply_filter(self, animate=True):
-        q = self.search.value().strip().lower()
-        self.filtered = [g for g in self.app.games
-                         if (not q or q in g.name.lower()) and (self.platform == "All" or self.platform in g.platforms)]
-        self.list.set_rows(self.filtered, animate=animate)
-        self.update_subtitle()
-
-    def update_subtitle(self, text=None):
-        if text:
-            self.subtitle.configure(text=text, fg=C["muted"])
-            return
-        n = len(self.app.games)
-        if not n:
-            t = "No games yet - scan your PC to find them"
-        elif len(self.filtered) != n:
-            t = f"Showing {len(self.filtered)} of {n} games"
-        else:
-            plats = len({p for g in self.app.games for p in g.platforms})
-            t = f"{n} game{'s' if n != 1 else ''} found on {plats} platform{'s' if plats != 1 else ''}"
-        self.subtitle.configure(text=t, fg=C["dim"])
-
-    def render_row(self, cv, i, g, y, w, hover):
-        tag = f"r{i}"
-        h = cv.row_h - px(8)
-        playing = g.name in self.app.running_names
-        t = self.list.level(i)
-        fill = mix(C["card"], C["hover"], t)
-        round_rect(cv, 0, y, w, y + h, px(12), fill=fill, outline=mix(fill, "#2e2e34", t), tags=tag)
-        # monogram tile
-        ts = px(36)
-        tx, ty = px(14), y + (h - ts) / 2
-        round_rect(cv, tx, ty, tx + ts, ty + ts, px(10), fill=("#1f4a37" if playing else "#222226"), outline="", tags=tag)
-        icon = self.app.art.get("icon", g)
-        if icon:
-            cv.create_image(tx + ts / 2, ty + ts / 2, image=icon, tags=tag)
-        else:
-            letter = next((ch for ch in g.name if ch.isalnum()), "?").upper()
-            cv.create_text(tx + ts / 2, ty + ts / 2, text=letter, fill=(C["green"] if playing else C["muted"]),
-                           font=F["h3"], tags=tag)
-        x = tx + ts + px(14)
-        right = (px(130) if playing else px(56)) + ((px(36) if playing else px(72)) if hover else 0)
-        cv.create_text(x, y + h / 2 - px(9), text=fit_text(g.name, F["h3"], w - x - right), anchor="w",
-                       fill=C["text"], font=F["h3"], tags=tag)
-        # platform chips
-        cx = x
-        cy = y + h / 2 + px(11)
-        for p in (g.platforms or ["Other"])[:4]:
-            icon = ICON(PLATFORM_ICON.get(p, "p_other"))
-            label = "Added by you" if (p == "Other" and g.manual) else p
-            lw = F["tiny"].measure(label)
-            cw = lw + px(14) + (icon.width() + px(5) if icon else 0)
-            round_rect(cv, cx, cy - px(9), cx + cw, cy + px(9), px(9), fill=C["chip"], outline="", tags=tag)
-            ix = cx + px(7)
-            if icon:
-                cv.create_image(ix + icon.width() / 2, cy, image=icon, tags=tag)
-                ix += icon.width() + px(5)
-            cv.create_text(ix, cy, text=label, anchor="w", fill=C["muted"], font=F["tiny"], tags=tag)
-            cx += cw + px(6)
-        if name_key(g.name) in self.app.profiles:
-            lw = F["tiny"].measure("Profile")
-            round_rect(cv, cx, cy - px(9), cx + lw + px(14), cy + px(9), px(9), fill="#241d33", outline="", tags=tag)
-            cv.create_text(cx + px(7), cy, text="Profile", anchor="w", fill=C["accent_hi"], font=F["tiny"], tags=tag)
-        # right side
-        if playing:
-            pw = px(84)
-            px0 = w - px(56) - pw - (px(36) if hover else 0)
-            round_rect(cv, px0, y + h / 2 - px(12), px0 + pw, y + h / 2 + px(12), px(12), fill=C["green_bg"], outline="", tags=tag)
-            cv.create_oval(px0 + px(11), y + h / 2 - px(4), px0 + px(19), y + h / 2 + px(4), fill=C["green"], outline="", tags=tag)
-            cv.create_text(px0 + px(26), y + h / 2, text="Playing", anchor="w", fill=C["green"], font=F["smallb"], tags=tag)
-        if hover:
-            bx = w - px(30)
-            round_rect(cv, bx - px(16), y + h / 2 - px(16), bx + px(16), y + h / 2 + px(16), px(9),
-                       fill="#26262b", outline="", tags=tag)
-            img = ICON("hide_row_hover")
-            if img:
-                cv.create_image(bx, y + h / 2, image=img, tags=tag)
-            ex = w - px(66)
-            round_rect(cv, ex - px(16), y + h / 2 - px(16), ex + px(16), y + h / 2 + px(16), px(9),
-                       fill="#26262b", outline="", tags=tag)
-            draw_pencil(cv, ex, y + h / 2, tag)
-            if not playing:
-                lx = w - px(102)
-                round_rect(cv, lx - px(16), y + h / 2 - px(16), lx + px(16), y + h / 2 + px(16), px(9),
-                           fill="#ececee", outline="", tags=tag)
-                draw_play(cv, lx, y + h / 2, px(12), tag, color="#0c0c0e")
-
-    def render_empty(self, cv, w, h):
-        cy = max(px(120), h / 2 - px(40))
-        img = ICON("empty")
-        if img:
-            cv.create_image(w / 2, cy - px(36), image=img)
-        if self.app.games:
-            title, sub = "No games match", "Try a different search or platform."
-        else:
-            title, sub = "No games yet", "Click “Scan for games” to find everything installed on this PC."
-        cv.create_text(w / 2, cy + px(10), text=title, fill=C["text"], font=F["h2"])
-        cv.create_text(w / 2, cy + px(36), text=sub, fill=C["dim"], font=F["body"])
-
-    def row_click(self, i, g, x, y):
-        if self.view == "grid":
-            cell, cw = self.grid_cell, px(self.CARD_W)
-            c = int(x // cell)
-            if c >= len(g):
-                return
-            lx, ly = x - c * cell, y
-            if lx > cw:
-                return
-            if ly <= px(44) and lx >= cw - px(40):
-                self.app.hide_game(g[c])
-            elif ly <= px(44) and lx >= cw - px(74):
-                self.app.edit_profile(g[c])
-            elif math.hypot(lx - cw / 2, ly - px(self.CARD_H) / 2) <= px(28) and g[c].name not in self.app.running_names:
-                self.app.play_game(g[c])
-            return
-        w = self.list._last_w - px(12)
-        if x >= w - px(48):
-            self.app.hide_game(g)
-        elif x >= w - px(84):
-            self.app.edit_profile(g)
-        elif x >= w - px(120) and g.name not in self.app.running_names:
-            self.app.play_game(g)
-
-    def on_show(self):
-        self.draw_card()
-
-
-class HiddenPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app, "Hidden games",
-                         "Hidden games are never tracked. Restore one, then scan again to bring it back.")
-        self.list = ListView(self, 60, self.render_row, self.row_click, empty=self.render_empty)
-        self.list.pack(fill="both", expand=True, padx=(px(32), px(20)), pady=(px(4), px(16)))
-
-    def on_show(self):
-        names = sorted(self.app.excluded_names(), key=str.lower)
-        self.list.set_rows(names)
-
-    def render_row(self, cv, i, name, y, w, hover):
-        tag = f"r{i}"
-        h = cv.row_h - px(8)
-        fill = C["hover"] if hover else C["card"]
-        round_rect(cv, 0, y, w, y + h, px(12), fill=fill, outline=("#2e2e34" if hover else fill), tags=tag)
-        img = ICON("hide_row")
-        if img:
-            cv.create_image(px(28), y + h / 2, image=img, tags=tag)
-        cv.create_text(px(52), y + h / 2, text=fit_text(name, F["h3"], w - px(200)), anchor="w", fill=C["text"],
-                       font=F["h3"], tags=tag)
-        bw = px(96)
-        bx = w - px(14) - bw
-        round_rect(cv, bx, y + h / 2 - px(15), bx + bw, y + h / 2 + px(15), px(9),
-                   fill=("#2c2c32" if hover else "#1f1f23"), outline="", tags=tag)
-        r = ICON("restore")
-        if r:
-            cv.create_image(bx + px(20), y + h / 2, image=r, tags=tag)
-        cv.create_text(bx + px(34), y + h / 2, text="Restore", anchor="w", fill=C["text"], font=F["smallb"], tags=tag)
-
-    def render_empty(self, cv, w, h):
-        cy = max(px(120), h / 2 - px(40))
-        img = ICON("empty")
-        if img:
-            cv.create_image(w / 2, cy - px(36), image=img)
-        cv.create_text(w / 2, cy + px(10), text="Nothing hidden", fill=C["text"], font=F["h2"])
-        cv.create_text(w / 2, cy + px(36), text="Hover a game in your library and click the eye icon to hide it.",
-                       fill=C["dim"], font=F["body"])
-
-    def row_click(self, i, name, x, y):
-        if x >= self.list._last_w - px(12) - px(120):
-            self.app.restore_game(name)
-            self.on_show()
-
-
-class TwitchPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app, "Twitch", "Connect once - the app keeps you signed in and refreshes it safely.")
-        self.body = ScrollArea(self)   # the settings no longer fit small windows
-        self.body.pack(fill="both", expand=True)
-        body = self.body.inner
-        self.card = tk.Canvas(body, height=px(210), bg=C["bg"], highlightthickness=0)
-        self.card.pack(fill="x", padx=(px(32), px(18)))
-        self.card.bind("<Configure>", lambda e: self.draw())
-        self.error = None        # reason the last sign-in attempt failed
-        self.btns = tk.Frame(body, bg=C["bg"])
-        self.btns.pack(fill="x", padx=(px(32), px(18)), pady=(px(14), px(8)))
-        self.spin = 0
-        self.device = None       # device-flow data while signing in
-        self.cancel = None
-        self.anim = Anim(self)
-
-        sec = tk.Frame(body, bg=C["bg"])
-        sec.pack(fill="x", padx=(px(32), px(18)), pady=(px(18), 0))
-        tk.Label(sec, text="BEHAVIOUR", font=F["tiny"], bg=C["bg"], fg=C["faint"]).pack(anchor="w", pady=(0, px(8)))
-        self._setting_row(sec, "Switch to Just Chatting when I close a game",
-                          "Off = keep the last game's category until you start another one.", "back_to_chatting")
-        self._setting_row(sec, "Only switch while I'm live",
-                          "On = nothing changes on Twitch until you go live. Checked about once a minute.", "live_only")
-        self._setting_row(sec, "Show a notification when a game is detected",
-                          "Silent Windows notification while the app is in the tray.", "notifications")
-
-        about = tk.Frame(body, bg=C["bg"])
-        about.pack(fill="x", padx=(px(32), px(18)), pady=(px(22), px(24)))
-        tk.Label(about, text="ABOUT", font=F["tiny"], bg=C["bg"], fg=C["faint"]).pack(anchor="w", pady=(0, px(8)))
-        row = tk.Frame(about, bg=C["bg"])
-        row.pack(fill="x")
-        tk.Label(row, text=f"{APP_NAME} {APP_VERSION}", font=F["body"], bg=C["bg"], fg=C["muted"]).pack(side="left")
-        Button(row, "Send feedback", lambda: webbrowser.open(FEEDBACK_URL), style="ghost", height=32).pack(side="right")
-        Button(row, "Check for updates", app.on_update_click, height=32).pack(side="right", padx=(0, px(8)))
-        self.body.tag_tree()
-
-    def _setting_row(self, parent, title, sub, key):
-        row = tk.Frame(parent, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
-        row.pack(fill="x", pady=(0, px(8)))
-        inner = tk.Frame(row, bg=C["card"])
-        inner.pack(fill="x", padx=px(16), pady=px(12))
-        txt = tk.Frame(inner, bg=C["card"])
-        txt.pack(side="left", fill="x", expand=True)
-        tk.Label(txt, text=title, font=F["bodyb"], bg=C["card"], fg=C["text"]).pack(anchor="w")
-        tk.Label(txt, text=sub, font=F["small"], bg=C["card"], fg=C["dim"]).pack(anchor="w")
-        Toggle(inner, self.app.settings[key], lambda v, k=key: self.app.set_setting(k, v), bg=C["card"]).pack(side="right")
-
-    ERRORS = {
-        "denied": ("You declined on Twitch", "No problem - nothing was changed. Try again whenever you're ready."),
-        "expired": ("The code expired", "Codes last about 30 minutes. Get a fresh one - it only takes a second."),
-        "offline": ("Can't reach Twitch", "Check your internet connection, then try again."),
-        "twitch": ("Twitch had a problem", "Twitch didn't accept the request. Please try again in a moment."),
-        "wrong_token": ("That sign-in can't be used", "Twitch didn't grant the permission we need. Try again and click Authorize."),
-    }
-
-    def on_show(self):
-        self.draw()
-        if self.app.twitch.connected and not self.device:
-            self.app.refresh_current_category()
-
-    def draw(self):
-        cv = self.card
-        cv.delete("all")
-        w, h = cv.winfo_width(), px(210)
-        if w < 50:
-            return
-        gradient_round(cv, 0, 0, w, h, px(16), "#231d2e", "#141417")
-        round_rect(cv, 0, 0, w - 1, h - 1, px(16), fill="", outline="#2f2840")
-        tw = ICON("twitch")
-        if tw:
-            cv.create_image(px(40), px(40), image=tw)
-        for c in self.btns.winfo_children():
-            c.destroy()
-        if self.device:
-            self._draw_waiting(cv, w)
-        elif self.error:
-            self._draw_error(cv, w)
-        elif self.app.twitch.connected:
-            self._draw_connected(cv, w)
-        else:
-            self._draw_intro(cv, w)
-        self.body.tag_tree(self.btns)
-
-    def _bullet(self, cv, x, y, icon, text, color=None):
-        img = ICON(icon)
-        if img:
-            cv.create_image(x + img.width() / 2, y, image=img)
-        cv.create_text(x + px(26), y, text=fit_text(text, F["small"], self.card.winfo_width() - x - px(50)), anchor="w",
-                       fill=color or C["muted"], font=F["small"])
-
-    def _draw_intro(self, cv, w):
-        tx = px(68)
-        cv.create_text(tx, px(32), text="Connect your Twitch account", anchor="w", fill=C["text"], font=F["h2"])
-        cv.create_text(tx, px(56), text=fit_text("Takes about 10 seconds. You approve it on twitch.tv - this app never "
-                                                 "sees your password.", F["body"], w - tx - px(24)),
-                       anchor="w", fill=C["muted"], font=F["body"])
-        self._bullet(cv, tx, px(96), "shield", "One permission only: “Manage your broadcast” - for your category, title and tags.")
-        self._bullet(cv, tx, px(124), "lock", "Sign-in happens in your browser. No password or secret key is stored in this app.")
-        self._bullet(cv, tx, px(152), "key", "Your sign-in is encrypted for your Windows account and never leaves this PC.")
-        if self.app.twitch.lost_login:
-            self._bullet(cv, tx, px(184), "warn", "Your previous sign-in expired or came from an older version - please connect again.",
-                         C["amber"])
-        self.connect_btn = Button(self.btns, "Connect with Twitch", self.connect, style="accent", icon="twitch_btn")
-        self.connect_btn.pack(side="left")
-        tk.Label(self.btns, text="You can disconnect any time.", font=F["small"], bg=C["bg"], fg=C["dim"]).pack(side="left", padx=px(14))
-
-    def _draw_waiting(self, cv, w):
-        tx = px(68)
-        cv.create_text(tx, px(32), text="Approve on Twitch", anchor="w", fill=C["text"], font=F["h2"])
-        cv.create_text(tx, px(56), text="Twitch opened in your browser with the code already filled in.",
-                       anchor="w", fill=C["muted"], font=F["body"])
-        for i, (y, text) in enumerate(((px(92), "Check that this code matches the one on Twitch"),
-                                       (px(176), "Click Activate, then Authorize - this window updates by itself"))):
-            cv.create_oval(tx, y - px(10), tx + px(20), y + px(10), fill="#2c2440", outline="")
-            cv.create_text(tx + px(10), y, text=str(i + 1), fill=C["accent_hi"], font=F["tiny"])
-            cv.create_text(tx + px(30), y, text=text, anchor="w", fill=C["text"], font=F["bodyb"])
-        code = self.device.get("user_code", "")
-        shown = "  ".join(code[i:i + 4] for i in range(0, len(code), 4)) if len(code) > 4 else code
-        round_rect(cv, tx + px(28), px(108), tx + px(28) + F["code"].measure(shown) + px(32), px(156), px(12),
-                   fill="#1a1524", outline="#3b2f55")
-        cv.create_text(tx + px(44), px(132), text=shown, anchor="w", fill=C["accent_hi"], font=F["code"])
-        # live status on the right
-        rx = w - px(250)
-        r, cy = px(7), px(34)
-        cv.create_arc(rx - r, cy - r, rx + r, cy + r, start=self.spin, extent=270, style="arc",
-                      outline=C["accent_hi"], width=max(1, px(2)), tags="spin")
-        cv.create_text(rx + px(16), cy, text="Waiting for your approval…", anchor="w", fill=C["muted"], font=F["small"])
-        clock = ICON("clock")
-        if clock:
-            cv.create_image(rx, px(58), image=clock)
-        cv.create_text(rx + px(16), px(58), text=self._countdown(), anchor="w", fill=C["dim"], font=F["small"], tags="count")
-        Button(self.btns, "Open Twitch again", self.open_activation, style="accent", icon="external").pack(side="left")
-        Button(self.btns, "Copy code", self.copy_code, icon="copy").pack(side="left", padx=px(8))
-        Button(self.btns, "Cancel", self.cancel_connect, style="ghost").pack(side="left")
-
-    def _draw_error(self, cv, w):
-        tx = px(68)
-        title, sub = self.ERRORS.get(self.error, self.ERRORS["twitch"])
-        cv.create_text(tx, px(32), text=title, anchor="w", fill=C["text"], font=F["h2"])
-        cv.create_text(tx, px(56), text=sub, anchor="w", fill=C["muted"], font=F["body"])
-        self._bullet(cv, tx, px(96), "shield", "Nothing was saved. Your Twitch account wasn't changed.")
-        self.connect_btn = Button(self.btns, "Try again", self.connect, style="accent", icon="twitch_btn")
-        self.connect_btn.pack(side="left")
-        Button(self.btns, "Back", self.back, style="ghost").pack(side="left", padx=px(8))
-
-    def _draw_connected(self, cv, w):
-        tw_ = self.app.twitch
-        tx = px(68)
-        cv.create_text(tx, px(32), text=f"Connected as {tw_.login or 'your channel'}", anchor="w", fill=C["text"], font=F["h2"])
-        cv.create_text(tx, px(56), text="Your category follows the game you're playing while game detection is on.",
-                       anchor="w", fill=C["muted"], font=F["body"])
-        ok = ICON("ok")
-        pw = F["smallb"].measure("Signed in") + px(48)
-        bx = w - px(22) - pw
-        round_rect(cv, bx, px(18), bx + pw, px(46), px(14), fill="#12261d", outline="")
-        if ok:
-            cv.create_image(bx + px(18), px(32), image=ok)
-        cv.create_text(bx + px(34), px(32), text="Signed in", anchor="w", fill=C["green"], font=F["smallb"])
-        cols = [("CURRENT CATEGORY", self.app.category_status.get("name") or "Checking…"),
-                ("PERMISSION", "Manage broadcast"),
-                ("LAST CHECKED WITH TWITCH", ago(tw_.validated_at) or "Not yet")]
-        cw = (w - tx - px(24)) / 3
-        for i, (label, value) in enumerate(cols):
-            x = tx + i * cw
-            cv.create_text(x, px(104), text=label, anchor="w", fill=C["dim"], font=F["tiny"])
-            cv.create_text(x, px(128), text=fit_text(value, F["h3"], cw - px(16)), anchor="w", fill=C["text"], font=F["h3"])
-        self._bullet(cv, tx, px(176), "lock", "Stored encrypted on this PC. Disconnecting also cancels the sign-in on Twitch's side.")
-        Button(self.btns, "Disconnect", self.disconnect, style="danger", icon="logout").pack(side="left")
-        Button(self.btns, "Open my channel", lambda: webbrowser.open(f"https://twitch.tv/{tw_.login}")).pack(side="left", padx=px(8))
-
-    def _countdown(self):
-        left = int((self.device or {}).get("expires_at", 0) - time.time())
-        if left <= 0:
-            return "Code expired"
-        return f"Code expires in {left // 60}:{left % 60:02d}"
-
-    def _tick(self):
-        if not self.device:
-            return
-        self.spin = (self.spin - 12) % 360
-        cv = self.card
-        for it in cv.find_withtag("spin"):
-            cv.itemconfigure(it, start=self.spin)
-        for it in cv.find_withtag("count"):
-            cv.itemconfigure(it, text=self._countdown())
-        self.after(40, self._tick)
-
-    # -- actions
     def connect(self):
-        self.error = None
-        btn = getattr(self, "connect_btn", None)
-        if btn and btn.winfo_exists():
-            btn.set_loading(True)
-            btn.set_text("Opening Twitch…")
-
-        def work():
-            self.app.post("device", self.app.twitch.start_device_flow())
-        threading.Thread(target=work, daemon=True).start()
-
-    def device_started(self, result):
-        d, err = result
-        if not d:
-            self.error = err
-            self.draw()
-            return
-        self.device = d
-        self.cancel = threading.Event()
-        self.open_activation()
-        self.draw()
-        self._tick()
-        cancel = self.cancel
-
-        def work():
-            res = self.app.twitch.poll_device_flow(d, cancel)
-            if not cancel.is_set():
-                self.app.post("device_done", res)
-        threading.Thread(target=work, daemon=True).start()
-
-    def device_finished(self, result):
-        ok, reason = result
-        self.device = None
-        self.error = None if ok else reason
-        self.draw()
-        if ok:
-            self.app.on_twitch_connected()
-
-    def open_activation(self):
-        if self.device:
-            webbrowser.open(self.device.get("verification_uri") or "https://www.twitch.tv/activate")
-
-    def copy_code(self):
-        if self.device:
-            self.clipboard_clear()
-            self.clipboard_append(self.device.get("user_code", ""))
-            self.app.toast.show("Code copied", "ok", ms=1800)
+        self._do(self._app.connect)
 
     def cancel_connect(self):
-        if self.cancel:
-            self.cancel.set()
-        self.device = None
-        self.draw()
+        self._do(self._app.cancel_connect)
 
-    def back(self):
-        self.error = None
-        self.draw()
+    def open_activation(self):
+        self._do(self._app.open_activation)
 
     def disconnect(self):
-        self.app.twitch.disconnect()
-        self.app.category_status = {}
-        self.draw()
-        self.app.refresh_all()
-        self.app.toast.show("Twitch disconnected - your sign-in was cancelled", "info")
+        self._do(self._app.disconnect)
+
+    def check_updates(self):
+        self._do(self._app.on_update_click)
+
+    def install_update(self):
+        self._do(self._app.install_update)
+
+    def test_notification(self):
+        self._do(self._app.test_notification)
+
+    def toast_action(self, tid):
+        self._do(self._app.toast.run, int(tid))
+
+    def open_url(self, url):
+        url = str(url)
+        if url.startswith(ALLOWED_LINKS):
+            webbrowser.open(url)
+
+    def feedback(self):
+        webbrowser.open(FEEDBACK_URL)
+
+    def channel(self):
+        login = self._app.twitch.login
+        if login:
+            webbrowser.open(f"https://twitch.tv/{urllib.parse.quote(login)}")
 
 
-# ---------------------------------------------------------------- dialogs
-class Dialog(tk.Toplevel):
-    def __init__(self, app, title, width=520, height=360):
-        super().__init__(app.root, bg=C["bg"])
-        self.app = app
-        self.withdraw()
-        self.title(title)
-        self.resizable(False, False)
-        self.transient(app.root)
-        ico = resource_path("icon.ico")
-        if ico and IS_WIN:
-            try:
-                self.iconbitmap(ico)
-            except Exception:
-                pass
-        w, h = px(width), px(height)
-        r = app.root
-        x = r.winfo_rootx() + (r.winfo_width() - w) // 2
-        y = r.winfo_rooty() + (r.winfo_height() - h) // 3
-        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
-        self.body = tk.Frame(self, bg=C["bg"])
-        self.body.pack(fill="both", expand=True, padx=px(28), pady=px(24))
-        self.bind("<Escape>", lambda e: self.destroy())
-
-    def open(self):
-        dark_title_bar(self)
-        try:
-            self.attributes("-alpha", 0.0)
-        except tk.TclError:
-            pass
-        self.deiconify()
-        self.after(60, self._grab)
-        Anim(self).run("fade", 160, lambda t: self.attributes("-alpha", t))
-
-    def _grab(self):
-        try:
-            self.grab_set()
-            self.focus_force()
-        except tk.TclError:
-            pass
-
-    def field(self, parent, label):
-        tk.Label(parent, text=label, font=F["smallb"], bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(px(10), px(6)))
-        wrap = tk.Frame(parent, bg=C["input"], highlightthickness=1, highlightbackground=C["line"], highlightcolor="#5b5b64")
-        wrap.pack(fill="x")
-        e = tk.Entry(wrap, bd=0, relief="flat", bg=C["input"], fg=C["text"], insertbackground=C["text"],
-                     font=F["body"], highlightthickness=0)
-        e.pack(fill="x", padx=px(12), pady=px(9))
-        return e
-
-
-class AddGameDialog(Dialog):
-    def __init__(self, app):
-        super().__init__(app, "Add a game", 540, 372)
-        b = self.body
-        tk.Label(b, text="Add a game", font=F["big"], bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(b, text="For games the scan didn't find. Pick the folder the game is installed in - "
-                         "anything launched from inside it counts as this game.",
-                 font=F["small"], bg=C["bg"], fg=C["dim"], justify="left", wraplength=px(480)).pack(anchor="w", pady=(px(4), 0))
-        tk.Label(b, text="Game folder", font=F["smallb"], bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(px(14), px(6)))
-        row = tk.Frame(b, bg=C["bg"])
-        row.pack(fill="x")
-        self.folder = tk.StringVar()
-        lab_wrap = tk.Frame(row, bg=C["input"], highlightthickness=1, highlightbackground=C["line"])
-        lab_wrap.pack(side="left", fill="x", expand=True)
-        self.folder_label = tk.Label(lab_wrap, text="No folder selected", font=F["body"], bg=C["input"], fg=C["dim"], anchor="w")
-        self.folder_label.pack(fill="x", padx=px(12), pady=px(9))
-        Button(row, "Browse", self.browse, icon="folder").pack(side="left", padx=(px(8), 0))
-        self.name = self.field(b, "Game name (as it appears on Twitch)")
-        self.error = tk.Label(b, text="", font=F["small"], bg=C["bg"], fg=C["red"])
-        self.error.pack(anchor="w", pady=(px(8), 0))
-        btns = tk.Frame(b, bg=C["bg"])
-        btns.pack(side="bottom", fill="x")
-        Button(btns, "Add game", self.submit, style="primary", icon=None).pack(side="right")
-        Button(btns, "Cancel", self.destroy, style="ghost").pack(side="right", padx=(0, px(8)))
-        self.name.bind("<Return>", lambda e: self.submit())
-        self.open()
-
-    def browse(self):
-        d = filedialog.askdirectory(parent=self, title="Choose the game's install folder")
-        if d:
-            d = os.path.normpath(d)
-            self.folder.set(d)
-            self.folder_label.configure(text=fit_text(d, F["body"], px(330)), fg=C["text"])
-            if not self.name.get().strip():
-                self.name.insert(0, os.path.basename(d))
-            self.error.configure(text="")
-
-    def submit(self):
-        name, folder = clean_name(self.name.get()), self.folder.get()
-        if not folder or not os.path.isdir(folder):
-            self.error.configure(text="Please choose the folder the game is installed in.")
-            return
-        if not is_specific_dir(folder):
-            self.error.configure(text="That folder is too general (it holds many programs). Pick the game's own folder.")
-            return
-        if not name:
-            self.error.configure(text="Please type the game's name.")
-            return
-        self.app.add_manual_game(name, folder)
-        self.destroy()
-
-
-class GameProfileDialog(Dialog):
-    """Optional stream title and tags, applied together with the category when the game launches."""
-
-    def __init__(self, app, game):
-        super().__init__(app, "Game profile", 560, 470)
-        self.game = game
-        prof = app.profiles.get(name_key(game.name)) or {}
-        b = self.body
-        tk.Label(b, text=fit_text(game.name, F["big"], px(500)), font=F["big"], bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(b, text="Set when you launch this game, together with its category. Empty fields "
-                         "are left as they are on Twitch, and nothing is restored when the game closes.",
-                 font=F["small"], bg=C["bg"], fg=C["dim"], justify="left", wraplength=px(500)).pack(anchor="w", pady=(px(4), 0))
-        self.title_e = self.field(b, "Stream title")
-        self.title_e.insert(0, prof.get("title", ""))
-        self.count = tk.Label(b, text="", font=F["tiny"], bg=C["bg"], fg=C["dim"])
-        self.count.pack(anchor="e", pady=(px(4), 0))
-        self.tags_e = self.field(b, "Tags")
-        self.tags_e.insert(0, ", ".join(prof.get("tags", [])))
-        tk.Label(b, text=f"Separate with commas, e.g. English, Chill. Up to {TAGS_MAX} tags, {TAG_MAX} characters "
-                         "each, letters and numbers only.", font=F["tiny"], bg=C["bg"], fg=C["dim"],
-                 justify="left", wraplength=px(500)).pack(anchor="w", pady=(px(6), 0))
-        self.error = tk.Label(b, text="", font=F["small"], bg=C["bg"], fg=C["red"], justify="left", wraplength=px(500))
-        self.error.pack(anchor="w", pady=(px(8), 0))
-        btns = tk.Frame(b, bg=C["bg"])
-        btns.pack(side="bottom", fill="x")
-        Button(btns, "Save", self.submit, style="primary").pack(side="right")
-        Button(btns, "Cancel", self.destroy, style="ghost").pack(side="right", padx=(0, px(8)))
-        clear = Button(btns, "Clear profile", self.clear, style="ghost")
-        clear.pack(side="left")
-        clear.set_enabled(bool(prof))
-        self.title_e.bind("<KeyRelease>", lambda e: self._update_count())
-        for e in (self.title_e, self.tags_e):
-            e.bind("<Return>", lambda ev: self.submit())
-        self._update_count()
-        self.open()
-
-    def _update_count(self):
-        n = len(self.title_e.get().strip())
-        self.count.configure(text=f"{n}/{TITLE_MAX}", fg=C["red"] if n > TITLE_MAX else C["dim"])
-
-    def submit(self):
-        prof, err = validate_profile(self.title_e.get(), self.tags_e.get())
-        if err:
-            self.error.configure(text=err)
-            return
-        self.app.set_profile(self.game, prof)
-        self.destroy()
-
-    def clear(self):
-        self.app.set_profile(self.game, None)
-        self.destroy()
-
-
-class UpdateDialog(Dialog):
-    def __init__(self, app, info):
-        super().__init__(app, "Update available", 560, 470)
-        self.info = info
-        b = self.body
-        top = tk.Frame(b, bg=C["bg"])
-        top.pack(fill="x")
-        img = ICON("update")
-        if img:
-            tk.Label(top, image=img, bg=C["bg"]).pack(side="left", padx=(0, px(10)))
-        tk.Label(top, text=f"Version {info['version']} is ready", font=F["big"], bg=C["bg"], fg=C["text"]).pack(side="left")
-        tk.Label(b, text=f"You have {APP_VERSION}. Your games, settings and Twitch sign-in are kept.",
-                 font=F["small"], bg=C["bg"], fg=C["dim"]).pack(anchor="w", pady=(px(6), px(12)))
-        wrap = tk.Frame(b, bg=C["card"], highlightthickness=1, highlightbackground=C["line"])
-        wrap.pack(fill="both", expand=True)
-        txt = tk.Text(wrap, bg=C["card"], fg=C["muted"], font=F["small"], bd=0, relief="flat", wrap="word",
-                      padx=px(14), pady=px(12), height=8, highlightthickness=0)
-        txt.insert("1.0", info.get("notes") or "No release notes.")
-        txt.configure(state="disabled")
-        txt.pack(fill="both", expand=True)
-        self.status = tk.Label(b, text="", font=F["small"], bg=C["bg"], fg=C["muted"])
-        self.status.pack(anchor="w", pady=(px(10), px(6)))
-        btns = tk.Frame(b, bg=C["bg"])
-        btns.pack(fill="x")
-        self.install = Button(btns, "Install update", self.do_install, style="primary", icon="download")
-        self.install.pack(side="right")
-        Button(btns, "Later", self.destroy, style="ghost").pack(side="right", padx=(0, px(8)))
-        if info.get("page"):
-            Button(btns, "Release page", lambda: webbrowser.open(info["page"]), style="ghost").pack(side="left")
-        if not info.get("url"):
-            self.install.set_enabled(False)
-            self.status.configure(text="No installer attached to this release - use the release page.")
-        self.open()
-
-    def do_install(self):
-        self.install.set_loading(True)
-        self.install.set_text("Downloading…")
-
-        def progress(f):
-            self.app.post("call", lambda: self.status.configure(text=f"Downloading… {int(f * 100)}%"))
-
-        def work():
-            try:
-                path = download_update(self.info["url"], self.info.get("sums"), progress)
-                import subprocess
-                subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
-                self.app.post("call", lambda: (self.status.configure(text="Installing - the app will restart."),
-                                               self.app.root.after(1500, self.app.quit)))
-            except Exception as e:
-                msg = str(e) if isinstance(e, UpdateError) else "Download failed. Check your internet and try again."
-
-                def fail():
-                    self.install.set_loading(False)
-                    self.install.set_text("Try again")
-                    self.status.configure(text=msg, fg=C["red"], wraplength=px(500), justify="left")
-                self.app.post("call", fail)
-        threading.Thread(target=work, daemon=True).start()
-
-
-# ---------------------------------------------------------------- app
 DEFAULT_SETTINGS = {"detection": True, "back_to_chatting": True, "notifications": True, "tray_hint_shown": False,
-                    "setup_done": False, "view": "list", "live_only": False}
+                    "setup_done": False, "view": "grid", "live_only": False, "fixed_title": "",
+                    "chat": False, "activity": False, "viewers": False, "chat_anim": True}   # stream tools: off = never loaded
+EXTRAS = ("chat", "activity", "viewers")
 
 
 class App:
-    def __init__(self, root, instance_sock):
-        self.root = root
+    def __init__(self, instance_sock):
+        self.root = Loop()          # the logic thread's after() - same API the Tk app had
         self.q = queue.Queue()
         self.visible = True
         self.closing = False
@@ -4582,54 +3329,41 @@ class App:
         self.running_names = set()
         self.category_status = {}
         self.update_info = None
+        self.update_state = None  # None / {"busy", "progress", "error", "done"} while installing
         self.scanning = None     # None, "manual" (you clicked Scan) or "auto" (the quiet hourly scan)
-
-        root.title(APP_NAME)
-        root.configure(bg=C["bg"])
-        ico = resource_path("icon.ico")
-        try:
-            if ico:
-                root.iconbitmap(default=ico)
-            elif getattr(sys, "frozen", False):
-                root.iconbitmap(default=sys.executable)
-        except Exception:
-            pass
-        w, h = px(1120), px(740)
-        root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
-        root.minsize(px(940), px(620))
-
-        self.art = ArtStore(self.twitch, self.post, px(30), px(LibraryPage.CARD_W), px(LibraryPage.CARD_H))
-        self._art_job = None
-        self.sidebar = Sidebar(root, self)
-        self.sidebar.pack(side="left", fill="y")
-        self.main = tk.Frame(root, bg=C["bg"])
-        self.main.pack(side="left", fill="both", expand=True)
-        self.pages = {"library": LibraryPage(self.main, self), "hidden": HiddenPage(self.main, self),
-                      "twitch": TwitchPage(self.main, self)}
-        self.page = None
-        self.page_anim = Anim(root)
-        self.toast = Toast(root)
-        self.show_page("library", animate=False)
-        self.pages["library"].apply_filter(animate=True)
+        self.scan_label = None
+        self.on_air_since = None
+        self.device = None       # Twitch device sign-in while it runs
+        self.device_cancel = None
+        self.connect_error = None
+        self.ui = UI()
+        self.toast = Toast(self.ui)
+        self.art = ArtStore(self.twitch, self.post, *ART_SIZES)
+        self._push_job = None
+        self.instance_sock = instance_sock
+        self.focused = True        # the window is in front (no Windows notifications then)
+        self.hidden_games = {}     # name_key -> Game hidden this session, so Restore brings it straight back
+        self.chat = None           # TwitchChat while chat or the activity feed is on
+        self.chat_state = None
+        self.viewer_watch = None   # ViewerWatch while the viewer count is on
+        self.follow_watch = None   # FollowWatch while the activity feed is on (and Twitch allowed it)
+        self.stream = None         # {"live", "viewers"}
+        self.stream_events = []    # subs, gifts, raids, cheers, newest first
 
         self.tray = Tray(APP_NAME, lambda ev: self.post("tray", ev), self.tray_menu)
         self.tray_ok = self.tray.start()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        root.bind("<Unmap>", lambda e: self._vis(e, False))
-        root.bind("<Map>", lambda e: self._vis(e, True))
-
         if instance_sock:
             threading.Thread(target=self._listen, args=(instance_sock,), daemon=True).start()
-
         self.monitor.set_games(self.games, self.excluded_keys())
         if self.settings["detection"]:
             self.monitor.start()
-        self.root.after(200, self._pump)
+        self.root.after(150, self._pump)
         self.root.after(600, self._startup_tasks)
 
     # -- plumbing
     def post(self, kind, payload=None):
         self.q.put((kind, payload))
+        self.root.after(0, self._pump)
 
     def _pump(self):
         try:
@@ -4641,12 +3375,6 @@ class App:
                     pass
         except queue.Empty:
             pass
-        if not self.closing:
-            self.root.after(150 if self.visible else 1000, self._pump)
-
-    def _vis(self, e, on):
-        if e.widget is self.root:
-            self.visible = on
 
     def _listen(self, sock):
         while True:
@@ -4659,119 +3387,164 @@ class App:
             except Exception:
                 time.sleep(1)
 
+    def refresh(self):
+        """Send the page a fresh state soon (many changes in a row become one push)."""
+        if not self._push_job:
+            self._push_job = self.root.after(30, self._push_state)
+
+    def _push_state(self):
+        self._push_job = None
+        self.ui.push("state", self.snapshot())
+
+    def snapshot(self):
+        gs = []
+        for g in self.games:
+            k = name_key(g.name)
+            prof = self.profiles.get(k) or {}
+            gs.append({"key": k, "name": g.name, "platforms": g.platforms or ["Other"], "manual": g.manual,
+                       "dirs": g.dirs[:4], "playing": g.name in self.running_names,
+                       "profile": {"title": prof.get("title", ""), "tags": prof.get("tags", [])} if prof else None})
+        tw = self.twitch
+        dev = None
+        if self.device:
+            dev = {"code": self.device.get("user_code", ""), "expires_at": self.device.get("expires_at", 0)}
+        st = dict(self.category_status)
+        if st.get("at"):
+            st["ago"] = ago(st["at"])
+        return {
+            "version": APP_VERSION, "games": gs, "hidden": sorted(self.excluded, key=str.lower),
+            "settings": {k: self.settings.get(k) for k in DEFAULT_SETTINGS},
+            "twitch": {"connected": tw.connected, "login": tw.login, "lost_login": tw.lost_login,
+                       "followers_ok": tw.can_followers,
+                       "checked": ago(tw.validated_at) or "Not yet", "device": dev, "error": self.connect_error},
+            "category": st, "live_wait": self.live_wait if self.settings.get("live_only") else None,
+            "current": self.monitor.current if self.settings["detection"] else None,
+            "on_air_since": self.on_air_since, "now": time.time(),
+            "scanning": self.scanning == "manual", "scan_label": self.scan_label,
+            "update": self.update_info if (self.update_info or {}).get("available") else None,
+            "update_state": self.update_state,
+            "chat_state": self.chat_state if self.chat else None,
+            "stream": self.stream if self.settings["viewers"] else None,
+            "events": self.stream_events[:30] if self.settings["activity"] else [],
+            "setup": {"twitch": tw.connected, "games": bool(self.games), "detection": self.settings["detection"]},
+        }
+
+    def art_path(self, kind, key):
+        g = next((g for g in self.games if name_key(g.name) == key), None)
+        return self.art.get(kind, g) if g and kind in ("icon", "cover") else None
+
+    def with_game(self, key, fn):
+        g = next((g for g in self.games if name_key(g.name) == key), None)
+        if g:
+            fn(g)
+
     def _startup_tasks(self):
-        dark_title_bar(self.root)
-        self.pages["library"].list.redraw(animate=True)
         if self.first_run:
             self.scan()
         if self.twitch.connected:
             self.refresh_current_category()
         threading.Thread(target=lambda: self.post("update", check_for_update()), daemon=True).start()
         self.root.after(self.AUTO_SCAN_EVERY * 1000, self._auto_scan)
+        self.apply_extras()
         self._token_upkeep()
         self._tick_ui()
 
     def _token_upkeep(self):
         if self.twitch.connected:
-            threading.Thread(target=self.twitch.validate, daemon=True).start()
+            def work():
+                self.twitch.validate()
+                self.post("call", self.apply_extras)   # now we know which permissions Twitch granted
+            threading.Thread(target=work, daemon=True).start()
         self.root.after(30 * 60 * 1000, self._token_upkeep)
 
     def _tick_ui(self):
-        # keeps "Updated 3 min ago" fresh
-        if self.visible and self.page == "library":
-            self.pages["library"].draw_card()
+        # keeps "Synced 3 min ago" fresh
+        if self.visible:
+            self.refresh()
         self.root.after(30000, self._tick_ui)
 
     # -- events from threads
     def handle(self, kind, p):
-        lib = self.pages["library"]
         if kind == "game":
             game, prev, launched = p
             if game:
-                lib.flash_card()
+                self.on_air_since = time.time()   # on air with this game since now
+                self.ui.push("flash")
                 self.toast.show(f"{game} detected", "game")
-                if not self.visible and self.settings["notifications"] and self.tray_ok:
-                    extra = " - updating your Twitch category" if self.twitch.connected else ""
-                    self.tray.notify(f"{game} detected", f"Now playing {game}{extra}.")
+                extra = ", updating your Twitch category" if self.twitch.connected else ""
+                self.notify(f"{game} detected", f"Now playing {game}{extra}.")
                 if self.twitch.connected:
                     # a new launch always sets the category; going back to a game that was already
                     # running only does if you haven't picked another category on Twitch yourself
                     self.worker.request(game, force=launched,
                                         profile=self.profiles.get(name_key(game)) if launched else None)
             else:
+                self.on_air_since = None
                 if prev:
                     self.toast.show(f"{prev} closed", "info")
-                if self.twitch.connected and self.settings["back_to_chatting"]:
-                    self.worker.request(None, force=False)
+                if self.twitch.connected:
+                    self.worker.request(None, force=False, category=self.settings["back_to_chatting"])
             if self.tray_ok:
                 self.tray.set_tooltip(f"{APP_NAME} - " + (f"Playing {game}" if game else "No game running"))
-            lib.draw_card()
-            self.sidebar._draw_bottom()
+            self.refresh()
         elif kind == "running":
             for n in set(p) - self.running_names:
                 g = next((g for g in self.games if g.name == n), None)
                 if g:
                     self.art.note_exe(g, self.monitor.seen_exe.get(n))
             self.running_names = set(p)
-            if self.page == "library":
-                lib.list.redraw()
+            self.refresh()
         elif kind == "category_busy":
             self.category_status = dict(self.category_status, busy=True, error=None)
-            lib.draw_card()
+            self.refresh()
         elif kind == "category":
             ok, info, game = p
             if ok:
                 self.category_status = {"name": info, "at": time.time()}
             else:
                 self.category_status = dict(self.category_status, busy=False, error=info)
+                self.notify("Couldn't change your Twitch category", str(info))
                 if not self.twitch.connected:
-                    self.toast.show("Twitch sign-in expired - please reconnect", "warn")
-            lib.draw_card()
-            if self.page == "twitch":
-                self.pages["twitch"].draw()
+                    self.toast.show("Twitch sign-in expired, reconnect to continue", "warn")
+                    self.apply_extras()
+            self.refresh()
         elif kind == "live_wait":
             self.live_wait = p if self.settings.get("live_only") else None
-            lib.draw_card()
+            self.refresh()
         elif kind == "category_kept":
             name, game = p
             self.category_status = {"name": name or self.category_status.get("name"), "at": time.time(), "kept": True}
-            lib.draw_card()
-            if self.page == "twitch":
-                self.pages["twitch"].draw()
+            self.refresh()
         elif kind == "current_category":
             if p:
                 self.category_status = dict(self.category_status, name=p)
-            lib.draw_card()
-            if self.page == "twitch":
-                self.pages["twitch"].draw()
+            self.refresh()
         elif kind == "scan_progress":
             if self.scanning == "manual":
-                lib.update_subtitle(f"Looking for {p} games…")
+                self.scan_label = f"Looking for {p} games…"
+                self.refresh()
         elif kind == "scan_done":
             self.finish_scan(p)
         elif kind == "device":
-            self.pages["twitch"].device_started(p)
+            self.device_started(p)
         elif kind == "device_done":
-            self.pages["twitch"].device_finished(p)
-            if not p[0]:
-                self.sidebar._draw_nav()
+            self.device_finished(p)
         elif kind == "update":
             if p and p.get("available"):
                 self.update_info = p
-                self.sidebar._draw_bottom()
+                self.refresh()
         elif kind == "update_manual":
             if not p or p.get("error"):
                 self.toast.show("Couldn't check for updates", "error")
             elif p.get("available"):
                 self.update_info = p
-                self.sidebar._draw_bottom()
-                UpdateDialog(self, p)
+                self.refresh()
+                self.ui.push("goto", "settings")
             else:
                 self.toast.show(f"You're up to date ({APP_VERSION})", "ok")
         elif kind == "art":
             self.art.loaded(*p)
-            if not self._art_job:  # batch redraws while many images arrive
-                self._art_job = self.root.after(250, self._art_redraw)
+            self.ui.push("art", {"kind": p[0], "key": p[1]})
         elif kind == "show":
             self.show_window()
         elif kind == "tray":
@@ -4783,39 +3556,24 @@ class App:
                 self.quit()
         elif kind == "call":
             p()
-
-    # -- navigation
-    def show_page(self, key, animate=True):
-        if key == self.page:
-            return
-        for k, pg in self.pages.items():
-            if k != key:
-                pg.place_forget()
-        pg = self.pages[key]
-        self.page = key
-        self.sidebar.set_active(key)
-        pg.on_show()
-        if animate:
-            def step(t):
-                pg.place(x=px(26) * (1 - t), y=0, relwidth=1, relheight=1)
-            self.page_anim.run("page", 300, step, ease=ease_out_expo)
-        else:
-            pg.place(x=0, y=0, relwidth=1, relheight=1)
-
-    def nav_badge(self, key):
-        if key == "library" and self.games:
-            return str(len(self.games))
-        if key == "hidden" and self.excluded:
-            return str(len(self.excluded))
-        if key == "twitch" and not self.twitch.connected:
-            return "!"
-        return None
-
-    def refresh_all(self):
-        self.sidebar.draw()
-        lib = self.pages["library"]
-        lib.draw_card()
-        lib.draw_chips()
+        elif kind == "chat_state":
+            if self.chat:
+                self.chat_state = p
+                self.refresh()
+        elif kind in ("chat_msg", "chat_clear", "chat_delete"):
+            if self.chat and self.settings["chat"]:
+                self.ui.push(kind, p)
+        elif kind == "stream_event":
+            if self.settings["activity"]:
+                self.stream_events.insert(0, dict(p, t=time.time()))
+                del self.stream_events[50:]
+                if p["kind"] == "raid":
+                    self.notify("Incoming raid", p["text"])
+                self.refresh()
+        elif kind == "viewers":
+            if self.viewer_watch:
+                self.stream = p
+                self.refresh()
 
     # -- library actions
     def excluded_keys(self):
@@ -4858,14 +3616,13 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _scan_busy_ui(self):
-        btn = self.pages["library"].scan_btn
-        btn.set_loading(True)
-        btn.set_text("Scanning…")
-        self.pages["library"].draw_card()
+        self.scan_label = "Scanning…"
+        self.refresh()
 
     def finish_scan(self, found):
         auto = self.scanning == "auto"
         self.scanning = None
+        self.scan_label = None
         hidden = self.excluded_keys()
         found = [g for g in found if name_key(g.name) not in hidden]  # hidden while the scan ran
         before = {name_key(g.name) for g in self.games}
@@ -4882,10 +3639,7 @@ class App:
             self.games = found
             save_games(self.games)
             self.monitor.set_games(self.games, self.excluded_keys())
-            lib = self.pages["library"]
-            lib.apply_filter(animate=False)
-            lib.draw_chips()
-            self.sidebar.draw()
+            self.refresh()
             new = len(keys - before)
             if new:
                 self.toast.show(f"Found {new} new game{'s' if new != 1 else ''}", "ok")
@@ -4893,26 +3647,18 @@ class App:
         self.games = found
         save_games(self.games)
         self.monitor.set_games(self.games, self.excluded_keys())
-        lib = self.pages["library"]
-        lib.scan_btn.set_loading(False)
-        lib.scan_btn.set_text("Scan for games")
-        lib.apply_filter()
-        lib.draw_chips()
-        self.sidebar.draw()
+        self.refresh()
         new = len(keys - before)
         if self.check_setup_done():
             pass
         elif not self.games:
-            self.toast.show("No games found - add one manually", "warn")
+            self.toast.show("No games found, add one manually", "warn")
         elif new and before:
             self.toast.show(f"Found {new} new game{'s' if new != 1 else ''}", "ok")
         else:
             self.toast.show(f"{len(self.games)} games ready", "ok")
         if self.settings["detection"] and not self.monitor.active:
             self.monitor.start()
-
-    def add_game_dialog(self):
-        AddGameDialog(self)
 
     def add_manual_game(self, name, folder):
         k = name_key(name)
@@ -4927,10 +3673,7 @@ class App:
         self.save_excluded()
         save_games(self.games)
         self.monitor.set_games(self.games, self.excluded_keys())
-        lib = self.pages["library"]
-        lib.apply_filter()
-        lib.draw_chips()
-        self.sidebar.draw()
+        self.refresh()
         self.toast.show(f"Added {name}", "ok")
         if self.settings["detection"] and not self.monitor.active:
             self.monitor.start()
@@ -4938,14 +3681,12 @@ class App:
     def hide_game(self, game):
         idx = self.games.index(game) if game in self.games else len(self.games)
         self.excluded.add(game.name)
+        self.hidden_games[name_key(game.name)] = game
         self.games = [g for g in self.games if g is not game]
         self.save_excluded()
         save_games(self.games)
         self.monitor.set_games(self.games, self.excluded_keys())
-        lib = self.pages["library"]
-        lib.apply_filter(animate=False)
-        lib.draw_chips()
-        self.sidebar.draw()
+        self.refresh()
 
         def undo():
             self.excluded.discard(game.name)
@@ -4953,9 +3694,7 @@ class App:
             self.save_excluded()
             save_games(self.games)
             self.monitor.set_games(self.games, self.excluded_keys())
-            lib.apply_filter(animate=False)
-            lib.draw_chips()
-            self.sidebar.draw()
+            self.refresh()
         self.toast.show(f"{game.name} hidden", "info", action=("Undo", undo), ms=5000)
 
     def play_game(self, game):
@@ -4969,11 +3708,8 @@ class App:
             ok = launch_game(game)
             if not ok:
                 self.post("call", lambda: self.toast.show(
-                    f"Couldn't start {game.name} - open it from its launcher", "error"))
+                    f"Couldn't start {game.name}, open it from its launcher", "error"))
         threading.Thread(target=work, daemon=True).start()
-
-    def edit_profile(self, game):
-        GameProfileDialog(self, game)
 
     def set_profile(self, game, profile):
         """Save (or with None, remove) the stream title/tags used when `game` launches."""
@@ -4983,29 +3719,41 @@ class App:
         else:
             self.profiles.pop(k, None)
         save_profiles(self.profiles)
-        self.pages["library"].list.redraw()
+        self.refresh()
         self.toast.show(f"Profile saved for {game.name}" if profile else f"Profile cleared for {game.name}", "ok")
 
     def restore_game(self, name):
         self.excluded.discard(name)
         self.save_excluded()
+        game = self.hidden_games.pop(name_key(name), None)
+        if game and all(name_key(g.name) != name_key(name) for g in self.games):
+            self.games.append(game)
+            self.games.sort(key=lambda g: g.name.lower())
+            save_games(self.games)
+            self.toast.show(f"{name} is back", "ok")
+        else:
+            self.scan()   # hidden in an earlier session: the scan finds it again
+            self.toast.show(f"{name} restored, looking for it…", "ok")
         self.monitor.set_games(self.games, self.excluded_keys())
-        self.sidebar.draw()
-        self.toast.show(f"{name} restored - scan again to see it", "ok", action=("Scan now", lambda: (self.show_page("library"), self.scan())))
+        self.refresh()
 
     # -- settings
     def set_setting(self, key, value):
         self.settings[key] = value
         write_json(SETTINGS_FILE, self.settings)
+        if key in EXTRAS:
+            self.apply_extras(restart_chat=key == "chat")
         if key == "live_only":
             if not value:
                 self.live_wait = None
-                self.pages["library"].draw_card()
             self.worker.wake()  # a change that was waiting goes out now (or waits, if turned on)
+
+    def set_setting_ui(self, key, value):
+        self.set_setting(key, value if key in ("view", "fixed_title") else bool(value))
+        self.refresh()
 
     def set_detection(self, on, quiet=False):
         self.set_setting("detection", on)
-        self.sidebar.animate_toggle(on)
         if on:
             self.monitor.set_games(self.games, self.excluded_keys())
             self.monitor.start()
@@ -5014,11 +3762,52 @@ class App:
         else:
             self.monitor.stop()
             self.running_names = set()
-            self.pages["library"].list.redraw()
+            self.on_air_since = None
             if not quiet:
                 self.toast.show("Game detection is off", "info", ms=2200)
-        self.pages["library"].draw_card()
-        self.root.after(220, self.sidebar._draw_bottom)
+        self.refresh()
+
+    # -- notifications and stream tools
+    def notify(self, title, text):
+        """A Windows notification, when they're on and the window isn't in front."""
+        if self.settings["notifications"] and self.tray_ok and not (self.visible and self.focused):
+            self.tray.notify(title, text)
+
+    def test_notification(self):
+        if not self.tray_ok:
+            self.toast.show("Notifications need the tray icon, which couldn't start", "error")
+            return
+        self.tray.notify(APP_NAME, "Notifications work. You'll get one when a game is detected.")
+        self.toast.show("Test notification sent. Nothing showed up? Check Windows' Do not disturb", "info", ms=6000)
+
+    def apply_extras(self, restart_chat=False):
+        """Start or stop the stream tools to match Settings. Off means no thread and no connection."""
+        s, tw = self.settings, self.twitch
+        want_chat = bool((s["chat"] or s["activity"]) and tw.connected and tw.login)
+        if self.chat and (not want_chat or restart_chat or self.chat.login != tw.login.lower()):
+            self.chat.stop()
+            self.chat, self.chat_state = None, None
+            self.ui.push("chat_reset")
+        if want_chat and not self.chat:
+            self.chat = TwitchChat(tw.login, tw.user_id, self.post, emotes_on=s["chat"], twitch=tw)
+            self.chat.start()
+        want_viewers = bool(s["viewers"] and tw.connected)
+        if self.viewer_watch and not want_viewers:
+            self.viewer_watch.stop()
+            self.viewer_watch, self.stream = None, None
+        elif want_viewers and not self.viewer_watch:
+            self.viewer_watch = ViewerWatch(tw, self.post)
+            self.viewer_watch.start()
+        want_follows = bool(s["activity"] and tw.connected and tw.can_followers)
+        if self.follow_watch and not want_follows:
+            self.follow_watch.stop()
+            self.follow_watch = None
+        elif want_follows and not self.follow_watch:
+            self.follow_watch = FollowWatch(tw, self.post)
+            self.follow_watch.start()
+        if not s["activity"]:
+            self.stream_events = []
+        self.refresh()
 
     # -- twitch
     def refresh_current_category(self):
@@ -5026,30 +3815,70 @@ class App:
             self.post("current_category", self.twitch.current_category())
         threading.Thread(target=work, daemon=True).start()
 
-    def _art_redraw(self):
-        self._art_job = None
-        lib = self.pages["library"]
-        if self.page == "library" and self.visible:
-            for i in list(lib.list.drawn):
-                lib.list.redraw_row(i)
-            lib.draw_card()
-
     def setup_complete(self):
         return bool(self.twitch.connected and self.games and self.settings["detection"])
 
-    def start_connect(self):
-        """One click from anywhere: open the Twitch tab and start the sign-in."""
-        self.show_page("twitch")
-        tp = self.pages["twitch"]
-        if not tp.device:
-            tp.connect()
+    def connect(self):
+        """Start Twitch's device sign-in: the code shows in the app and twitch.tv opens."""
+        if self.device:
+            return
+        self.connect_error = None
+        self.ui.push("goto", "settings")
+
+        def work():
+            self.post("device", self.twitch.start_device_flow())
+        threading.Thread(target=work, daemon=True).start()
+
+    def device_started(self, result):
+        d, err = result
+        if not d:
+            self.connect_error = err
+            self.refresh()
+            return
+        self.device = d
+        self.device_cancel = cancel = threading.Event()
+        self.open_activation()
+        self.refresh()
+
+        def work():
+            res = self.twitch.poll_device_flow(d, cancel)
+            if not cancel.is_set():
+                self.post("device_done", res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def device_finished(self, result):
+        ok, reason = result
+        self.device = None
+        self.connect_error = None if ok else reason
+        self.refresh()
+        if ok:
+            self.on_twitch_connected()
+
+    def open_activation(self):
+        if self.device:
+            webbrowser.open(self.device.get("verification_uri") or "https://www.twitch.tv/activate")
+
+    def cancel_connect(self):
+        if self.device_cancel:
+            self.device_cancel.set()
+        self.device = None
+        self.connect_error = None
+        self.refresh()
+
+    def disconnect(self):
+        self.twitch.disconnect()
+        self.category_status = {}
+        self.apply_extras()
+        self.refresh()
+        self.toast.show("Twitch disconnected, sign-in cancelled", "info")
 
     def on_twitch_connected(self):
         """Signed in: bring the app back to the front and switch everything on."""
         self.show_window()
         self.art.forget_misses()
-        self.refresh_all()
+        self.refresh()
         self.refresh_current_category()
+        self.apply_extras()
         if not self.settings["detection"]:
             self.set_detection(True, quiet=True)
         if not self.games and not self.scanning:
@@ -5060,22 +3889,43 @@ class App:
             self.toast.show(f"Connected as {self.twitch.login}", "ok")
 
     def check_setup_done(self):
-        lib = self.pages["library"]
-        lib.draw_card()
+        self.refresh()
         if self.setup_complete() and not self.settings.get("setup_done"):
             self.set_setting("setup_done", True)
-            self.toast.show("You're all set - your category now follows your game", "ok", ms=5000)
-            lib.flash_card()
+            self.toast.show("All set, your category now follows your game", "ok", ms=5000)
+            self.ui.push("flash")
             return True
         return False
 
     # -- updates
     def on_update_click(self):
         if self.update_info and self.update_info.get("available"):
-            UpdateDialog(self, self.update_info)
+            self.ui.push("goto", "settings")
             return
         self.toast.show("Checking for updates…", "info", ms=1500)
         threading.Thread(target=lambda: self.post("update_manual", check_for_update(force=True)), daemon=True).start()
+
+    def install_update(self):
+        info = self.update_info
+        if not info or not info.get("url") or (self.update_state or {}).get("busy"):
+            return
+        self.update_state = {"busy": True, "progress": 0}
+        self.refresh()
+
+        def progress(f):
+            self.post("call", lambda: (self.update_state.update(progress=int(f * 100)), self.refresh()))
+
+        def work():
+            try:
+                path = download_update(info["url"], info.get("sums"), progress)
+                import subprocess
+                subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                self.post("call", lambda: (self.update_state.update(busy=False, done=True), self.refresh(),
+                                           self.root.after(1500, self.quit)))
+            except Exception as e:
+                msg = str(e) if isinstance(e, UpdateError) else "Download failed. Check your internet and try again."
+                self.post("call", lambda: (setattr(self, "update_state", {"error": msg}), self.refresh()))
+        threading.Thread(target=work, daemon=True).start()
 
     # -- window / tray
     def tray_menu(self):
@@ -5083,52 +3933,2015 @@ class App:
         return [("Open Twitch Game Changer", "open", False), ("Game detection", "toggle", on), None, ("Quit", "quit", False)]
 
     def on_close(self):
-        if self.tray_ok:
-            self.root.withdraw()
-            self.visible = False
-            if not self.settings.get("tray_hint_shown"):
-                self.tray.notify(APP_NAME, "Still running in the tray. Right-click the icon to quit.")
-                self.set_setting("tray_hint_shown", True)
-        else:
-            self.root.iconify()
+        """The window was closed into the tray (the View already hid it)."""
+        self.visible = False
+        if not self.settings.get("tray_hint_shown"):
+            self.tray.notify(APP_NAME, "Still running in the tray. Right-click the icon to quit.")
+            self.set_setting("tray_hint_shown", True)
 
     def show_window(self):
-        self.root.deiconify()
-        self.root.lift()
-        try:
-            self.root.focus_force()
-        except tk.TclError:
-            pass
         self.visible = True
+        self.ui.push("show")
+        self.refresh()
 
     def quit(self):
         self.closing = True
         self.monitor.stop()
+        if self.chat:
+            self.chat.stop()
+        if self.viewer_watch:
+            self.viewer_watch.stop()
+        if self.follow_watch:
+            self.follow_watch.stop()
         if self.tray_ok:
             self.tray.stop()
-        self.root.after(50, self.root.destroy)
+        self.ui.push("quit")
+
+
+# ============================================================================
+# Window: native Tk, every screen drawn on canvases. About 40 MB, no browser engine.
+# The App above owns all state on its logic thread; the View only draws the snapshots it's sent
+# and turns clicks into Api calls.
+# ============================================================================
+C = {"bg": "#0b0b0d", "panel": "#121215", "panel2": "#17171b", "hover": "#1c1c21", "raised": "#24242b",
+     "line": "#222227", "line2": "#2e2e35", "text": "#ededf0", "muted": "#a3a3ad", "dim": "#72727d",
+     "faint": "#4b4b55", "live": "#43d394", "live_bg": "#11241b", "amber": "#e8ad3d", "red": "#ef6b6b",
+     "twitch_bg": "#241a38", "btn": "#ededf0", "btn_hi": "#ffffff", "initial": "#34343d"}
+S = 1.0          # UI scale from the screen's DPI
+ART_SIZES = (40, 168, 224)   # icon px, cover w, h (scaled in main)
+PLATFORM_ICON = {"Steam": "p_steam", "Epic Games": "p_epic", "GOG": "p_gog", "Battle.net": "p_battlenet",
+                 "Riot Games": "p_riot", "EA": "p_ea", "EA/Origin": "p_ea", "Ubisoft": "p_ubisoft",
+                 "Xbox": "p_xbox", "Other": "p_other"}
+ERRORS = {
+    "denied": ("You declined on Twitch", "Nothing was changed. Try again when you're ready."),
+    "expired": ("The code expired", "Codes last about 30 minutes. Get a new one to try again."),
+    "offline": ("Can't reach Twitch", "Check your internet connection, then try again."),
+    "twitch": ("Twitch had a problem", "Twitch didn't accept the request. Try again in a moment."),
+    "wrong_token": ("That sign-in can't be used",
+                    "Twitch didn't grant the permission this app needs. Try again and click Authorize."),
+}
+
+
+def px(v):
+    return int(round(v * S))
+
+
+def mix(a, b, t):
+    t = max(0.0, min(1.0, t))
+    ra, ga, ba = int(a[1:3], 16), int(a[3:5], 16), int(a[5:7], 16)
+    rb, gb, bb = int(b[1:3], 16), int(b[3:5], 16), int(b[5:7], 16)
+    return "#%02x%02x%02x" % (int(ra + (rb - ra) * t), int(ga + (gb - ga) * t), int(ba + (bb - ba) * t))
+
+
+def ease(t):
+    return 1 - (1 - t) ** 3   # the one curve every motion uses
+
+
+def plat_name(p):
+    return "Added by you" if p == "Other" else p
+
+
+def plat_line(g):
+    return " · ".join(plat_name(p) for p in g["platforms"])
+
+
+def initial_of(name):
+    return next((c.upper() for c in name if c.isalnum()), "?")
+
+
+def rrect(cv, x1, y1, x2, y2, r, **kw):
+    """Rounded rectangle; r is the visible corner radius (Tk's spline spans 2r)."""
+    r = max(0, min(2 * r, (x2 - x1) / 2, (y2 - y1) / 2))
+    pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y1 + r, x2, y2 - r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
+           x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+def mask_corners(cv, x1, y1, x2, y2, r, bg, tags=()):
+    """Round an image's corners by painting the colour behind it over them (same curve as rrect)."""
+    for cx, cy, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+        pts = [cx, cy]
+        for k in range(9):
+            t = k / 8
+            pts += [cx + sx * r * (1 - t) ** 2, cy + sy * r * t * t]
+        cv.create_polygon(pts, fill=bg, outline="", tags=tags)
+
+
+def fit_text(text, font, max_w):
+    if font.measure(text) <= max_w:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid] + "…") <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "…"
+
+
+def glyph(cv, name, x, y, color, tags=(), s=16):
+    """The few line icons icons.py doesn't have, drawn on a 24-unit grid like Lucide."""
+    k, ox, oy = s / 24, x - s / 2, y - s / 2
+    w = max(1.0, 1.6 * S)
+    P = lambda *v: [ox + v[i] * k if i % 2 == 0 else oy + v[i] * k for i in range(len(v))]
+    line = lambda *v: cv.create_line(*P(*v), fill=color, width=w, capstyle="round", joinstyle="round", tags=tags)
+    if name == "x":
+        line(6, 6, 18, 18), line(18, 6, 6, 18)
+    elif name == "check":
+        line(5, 12.5, 10, 17, 19, 7)
+    elif name == "play":
+        cv.create_polygon(*P(8, 5, 19, 12, 8, 19), fill=color, outline=color, width=w, joinstyle="round", tags=tags)
+    elif name == "edit":
+        line(16, 4, 20, 8, 8.5, 19.5, 4, 20, 4.5, 15.5, 16, 4)
+    elif name == "list":
+        for yy in (6, 12, 18):
+            line(9, yy, 20, yy), line(4, yy, 4.2, yy)
+    elif name == "grid":
+        for a, b in ((4, 4), (13.5, 4), (4, 13.5), (13.5, 13.5)):
+            cv.create_rectangle(*P(a, b, a + 6.5, b + 6.5), outline=color, width=w, tags=tags)
+    elif name == "pad":
+        cv.create_polygon(*P(6, 7, 18, 7, 22, 15, 19, 18, 15, 15, 9, 15, 5, 18, 2, 15), smooth=True,
+                          outline=color, fill="", width=w, tags=tags)
+        line(6.5, 11, 9.5, 11), line(8, 9.5, 8, 12.5), line(15.5, 11, 15.6, 11), line(17.5, 10, 17.6, 10)
+
+
+class Icons:
+    """PNG icons from icons.py at the scale closest to this screen."""
+
+    def __init__(self):
+        self.key = min(("1.0", "1.5", "2.0"), key=lambda k: abs(float(k) - S))
+        self.src = {name: scales.get(self.key) for name, scales in ICONS.items()}
+        self.cache = {}
+
+    def __call__(self, name):
+        if name not in self.cache:
+            try:
+                self.cache[name] = tk.PhotoImage(data=self.src.pop(name), format="png")
+            except Exception:
+                self.cache[name] = None
+        return self.cache[name]
+
+
+F = {}
+
+
+def setup_fonts(root):
+    fams = set(tkfont.families(root))
+    pick = lambda *names: next((n for n in names if n in fams), "Segoe UI")
+    txt = pick("Segoe UI Variable Text", "Segoe UI")
+    semi = pick("Segoe UI Variable Text Semibold", "Segoe UI Semibold")
+    disp = pick("Segoe UI Variable Display Semib", "Segoe UI Semibold")
+    mono = pick("Cascadia Mono", "Consolas")
+    spec = {"h1": (disp, 28), "game": (disp, 34), "h2": (semi, 15), "b": (semi, 13), "t": (txt, 13),
+            "s": (txt, 12), "sb": (semi, 12), "xs": (txt, 11), "mono": (mono, 12), "monos": (mono, 11),
+            "code": (mono, 30), "init": (disp, 60), "brand": (semi, 14)}
+    for k, (fam, size) in spec.items():
+        F[k] = tkfont.Font(root=root, family=fam, size=-px(size))
+
+
+class Anim:
+    """Tweens on Tk's after(). While anything moves the system timer runs at 1 ms, so frames land
+    every ~7 ms (about 140 fps) instead of Windows' default 15.6 ms steps."""
+
+    def __init__(self, root):
+        self.root = root
+        self.jobs = {}
+        self.fast = False
+
+    @property
+    def busy(self):
+        return bool(self.jobs)
+
+    def _timer(self, on):
+        if IS_WIN and on != self.fast:
+            try:
+                (ctypes.windll.winmm.timeBeginPeriod if on else ctypes.windll.winmm.timeEndPeriod)(1)
+                self.fast = on
+            except Exception:
+                pass
+
+    def run(self, key, ms, fn, done=None):
+        self.cancel(key)
+        self._timer(True)
+        start = time.perf_counter()
+
+        def step():
+            t = min(1.0, (time.perf_counter() - start) * 1000 / ms)
+            try:
+                fn(ease(t))
+            except tk.TclError:
+                t = 1
+            if t < 1:
+                self.jobs[key] = self.root.after(7, step)
+                return
+            self.jobs.pop(key, None)
+            if not self.jobs:
+                self._timer(False)
+            if done:
+                done()
+        self.jobs[key] = None
+        step()
+
+    def cancel(self, key):
+        job = self.jobs.pop(key, None)
+        if job:
+            self.root.after_cancel(job)
+        if not self.jobs:
+            self._timer(False)
+
+
+class Board(tk.Canvas):
+    """A canvas that's redrawn from scratch on every render, with hover/click helpers.
+    Embedded widgets (text fields) are kept across renders so typing and focus survive."""
+
+    def __init__(self, master, view, bg=None, scroll=False):
+        super().__init__(master, bg=bg or C["bg"], highlightthickness=0, bd=0)
+        self.view, self.fill_bg = view, bg or C["bg"]
+        self.n = 0
+        self.bound = set()
+        self.wins = {}
+        self.used = set()
+        self.scroll, self.top, self.total = scroll, 0.0, 0
+        self.thumb = None
+
+    # -- drawing cycle
+    def begin(self):
+        for i in self.find_all():
+            if "win" not in self.gettags(i):
+                self.delete(i)
+        for t in self.bound:
+            for ev in ("<Enter>", "<Leave>", "<ButtonRelease-1>"):
+                self.tag_unbind(t, ev)
+        self.bound.clear()
+        self.n = 0
+        self.used = set()
+        self.thumb = None
+        self.config(cursor="")
+
+    def end(self, height):
+        for w, i in self.wins.items():
+            self.itemconfigure(i, state="normal" if w in self.used else "hidden")
+        if self.scroll:
+            vh = self.winfo_height()
+            self.total = max(height, vh)
+            self.configure(scrollregion=(0, 0, self.winfo_width(), self.total))
+            self.scroll_to(min(self.top, self.total - vh), animate=False)
+
+    def tag(self):
+        self.n += 1
+        return f"h{self.n}"
+
+    def widget(self, w, x, y, width, height):
+        self.used.add(w)
+        if w in self.wins:
+            self.coords(self.wins[w], x, y)
+            self.itemconfigure(self.wins[w], width=width, height=height)
+        else:
+            self.wins[w] = self.create_window(x, y, window=w, anchor="nw", width=width, height=height, tags=("win",))
+
+    def hot(self, tag, cmd, item=None, normal=None, hover=None, enter=None, leave=None):
+        self.bound.add(tag)
+
+        def on_enter(_):
+            self.config(cursor="hand2")
+            if item:
+                self.itemconfigure(item, fill=hover)
+            if enter:
+                enter()
+
+        def on_leave(_):
+            self.config(cursor="")
+            if item:
+                self.itemconfigure(item, fill=normal)
+            if leave:
+                leave()
+        self.tag_bind(tag, "<Enter>", on_enter)
+        self.tag_bind(tag, "<Leave>", on_leave)
+        if cmd:
+            self.tag_bind(tag, "<ButtonRelease-1>", lambda e: cmd())
+
+    # -- components
+    def text(self, x, y, s, font="t", fill=None, anchor="nw", **kw):
+        return self.create_text(x, y, text=s, font=F[font], fill=fill or C["text"], anchor=anchor, **kw)
+
+    def panel(self, x1, y1, x2, y2, r=16, fill=None, outline=None):
+        return rrect(self, x1, y1, x2, y2, px(r), fill=fill or C["panel"], outline=outline or C["line"])
+
+    BTN = {"primary": ("btn", "btn_hi", "bg", None), "secondary": ("panel2", "hover", "text", "line2"),
+           "ghost": (None, "hover", "muted", None), "danger": ("panel2", "hover", "red", "#3a2326"),
+           "twitch": ("#9147ff", "#a970ff", "btn_hi", None)}
+
+    def button(self, x, y, label, cmd, kind="secondary", icon=None, h=36, anchor="nw", disabled=False, under=None):
+        """Draws a button, returns its width. anchor "ne" puts its right edge at x."""
+        f = F["sb"] if h < 36 else F["b"]
+        iw = px(16) + px(8) if icon else 0
+        w = f.measure(label) + iw + px(28 if h >= 36 else 24)
+        h = px(h)
+        if anchor == "ne":
+            x -= w
+        fill, hov, fg, ol = self.BTN[kind]
+        col = lambda c: C.get(c, c) if c else None
+        under = under or self.fill_bg
+        fill_c = col(fill) or under
+        if disabled:
+            fill_c, fg = (mix(fill_c, under, .45), "dim") if kind == "primary" else (fill_c, "dim")
+        t = self.tag()
+        bg = rrect(self, x, y, x + w, y + h, px(10), fill=fill_c, outline=col(ol) or fill_c, tags=(t,))
+        cx = x + px(14 if h >= px(36) else 12)
+        if icon:
+            if isinstance(icon, str) and icon in ("play", "check", "x", "edit"):
+                glyph(self, icon, cx + px(8), y + h / 2, col(fg), tags=(t,))
+            else:
+                img = self.view.icons(icon)
+                if img:
+                    self.create_image(cx + px(8), y + h / 2, image=img, tags=(t,))
+            cx += iw
+        self.text(cx, y + h / 2, label, "sb" if h < px(36) else "b", fill=col(fg), anchor="w", tags=(t,))
+        if not disabled:
+            self.hot(t, cmd, bg, fill_c, col(hov) if fill else C["hover"])
+        return w
+
+    def icon_button(self, x, y, name, cmd, size=32, fill=None, color=None, tags=(), under=None):
+        t = self.tag()
+        s = px(size)
+        base = fill or under or self.fill_bg
+        bg = rrect(self, x, y, x + s, y + s, px(8), fill=base, outline=base, tags=(t,) + tuple(tags))
+        if name in ("play", "check", "x", "edit", "list", "grid"):
+            glyph(self, name, x + s / 2, y + s / 2, color or C["muted"], tags=(t,) + tuple(tags))
+        else:
+            img = self.view.icons(name)
+            if img:
+                self.create_image(x + s / 2, y + s / 2, image=img, tags=(t,) + tuple(tags))
+        self.hot(t, cmd, bg, base, C["raised"] if fill else C["hover"])
+        return t
+
+    def switch(self, x, y, on, cmd):
+        """A 36x20 switch whose knob slides when clicked."""
+        w, h = px(36), px(20)
+        t = self.tag()
+        track = rrect(self, x, y, x + w, y + h, h / 2, fill=C["live"] if on else C["raised"], outline="", tags=(t,))
+        k = h - px(6)
+        kx = lambda v: x + px(3) + (w - k - px(6)) * v
+        knob = self.create_oval(kx(on), y + px(3), kx(on) + k, y + px(3) + k, fill="#ffffff", outline="", tags=(t,))
+
+        def click():
+            a, b = (1, 0) if on else (0, 1)
+
+            def step(e):
+                v = a + (b - a) * e
+                self.coords(knob, kx(v), y + px(3), kx(v) + k, y + px(3) + k)
+                self.itemconfigure(track, fill=mix(C["raised"], C["live"], v))
+            self.view.anim.run(("sw", id(self), x, y), 180, step)
+            cmd()
+        self.hot(t, click)
+        return t
+
+    def dot(self, x, y, color, r=4, tags=()):
+        return self.create_oval(x - px(r), y - px(r), x + px(r), y + px(r), fill=color, outline="", tags=tags)
+
+    # -- scrolling
+    def wheel(self, delta):
+        if not self.scroll:
+            return
+        vh = self.winfo_height()
+        target = max(0, min(self.total - vh, getattr(self, "_target", self.top) - delta / 120 * px(110)))
+        self._target = target
+        start = self.top
+        self.view.anim.run(("scroll", id(self)), 220, lambda e: self.scroll_to(start + (target - start) * e, False),
+                           done=lambda: setattr(self, "_target", self.top))
+
+    def scroll_to(self, top, animate=False):
+        vh = self.winfo_height()
+        self.top = max(0.0, min(float(top), max(0, self.total - vh)))
+        self._target = self.top
+        if self.total:
+            self.yview_moveto(self.top / self.total)
+        if self.thumb:
+            self.delete(self.thumb)
+            self.thumb = None
+        if self.total > vh + 1:
+            th = max(px(40), vh * vh / self.total)
+            ty = self.top + (vh - th) * self.top / (self.total - vh)
+            x = self.winfo_width() - px(6)
+            self.thumb = self.create_line(x, ty + px(4), x, ty + th - px(4), fill=C["line2"], width=px(4),
+                                          capstyle="round")
+
+
+class Field(tk.Entry):
+    """A flat text field with a dim placeholder while it's empty and not focused."""
+
+    def __init__(self, master, bg=None, placeholder=""):
+        bg = bg or C["panel2"]
+        super().__init__(master, bg=bg, fg=C["text"], insertbackground=C["text"], relief="flat", bd=0,
+                         font=F["t"], highlightthickness=0, selectbackground=C["raised"], selectforeground=C["text"])
+        self.ph, self.showing = placeholder, False
+        self.bind("<FocusIn>", lambda e: self._hide(), add="+")
+        self.bind("<FocusOut>", lambda e: self._show(), add="+")
+        self._show()
+
+    def _show(self):
+        if self.ph and not super().get():
+            self.showing = True
+            self.insert(0, self.ph)
+            self.configure(fg=C["dim"])
+
+    def _hide(self):
+        if self.showing:
+            self.showing = False
+            self.delete(0, "end")
+            self.configure(fg=C["text"])
+
+    def get(self):
+        return "" if self.showing else super().get()
+
+    def set(self, value):
+        self._hide()
+        self.delete(0, "end")
+        self.insert(0, value)
+        if self.focus_get() is not self:
+            self._show()
+
+
+class View:
+    def __init__(self, app, root):
+        self.app, self.root = app, root
+        self.api = Api(app)
+        self.S = None
+        self.page = "live"
+        self.platform = "All"
+        self.show_hidden = False
+        self.q = ""
+        self.drawer = None          # game key, "+add", or None
+        self.add_folder = ""
+        self.errors = {}
+        self.art = {}               # (kind, key) -> PhotoImage | None | "pending"
+        self.small = {}             # key -> half-size cover for the side panel
+        self.tints = {}             # key -> average colour of its cover
+        self.inbox = queue.Queue()
+        self.anim = Anim(root)
+        self.icons = Icons()
+        self.visible = True
+        self._job = None
+        self.dirty = set()
+        self.toast_job = None
+        self.animated, self._anim_job = [], None
+        self.chat_msgs = collections.deque(maxlen=300)   # what the chat views are built from
+        self.chat_box = self.chat_side = None             # the Live tab's box, and the sidebar
+        self.emote_imgs = {}                              # emote / badge url -> PhotoImage (None: no image)
+        self.tc_item = None
+        self.cd_item = None
+        root.configure(bg=C["bg"])
+
+        self.header = Board(root, self)
+        self.header.configure(height=px(56))
+        self.header.pack(fill="x")
+        self.body = tk.Frame(root, bg=C["bg"])
+        self.body.pack(fill="both", expand=True)
+        self.pages = {n: Board(self.body, self, scroll=True) for n in ("live", "games", "settings")}
+        self.pages["chat"] = Board(self.body, self)    # full chat; its tab shows only after you click Open
+        self.chat_tab = False
+        self.pages["live"].place(x=0, y=0, relwidth=1, relheight=1)
+        self.side = Board(self.body, self, bg=C["panel"], scroll=True)
+        self.side_open = False
+        self.toastc = Board(root, self)
+
+        self.e_search = Field(self.pages["games"], placeholder="Search")
+        self.e_search.bind("<KeyRelease>", lambda e: self._search())
+        self.e_title = Field(self.side, C["bg"])
+        self.e_title.bind("<KeyRelease>", lambda e: self._count())
+        self.e_tags = Field(self.side, C["bg"])
+        self.e_name = Field(self.side, C["bg"])
+        for e in (self.e_title, self.e_tags):
+            e.bind("<Return>", lambda ev: self._save_profile())
+        self.e_name.bind("<Return>", lambda ev: self._add())
+        self.e_fixed = Field(self.pages["live"], C["bg"], placeholder="Empty: your title from before the game")
+        self.e_fixed.bind("<Return>", lambda ev: self._save_fixed())
+        self.e_fixed.bind("<KeyRelease>", lambda ev: self.render_soon())
+        self.fixed_err = None
+        self.fixed_seen = None
+
+        for b in list(self.pages.values()) + [self.side]:
+            b.bind("<Configure>", lambda e: self.render_soon())
+            b.bind("<ButtonRelease-1>", self._empty_click, add="+")
+        self.header.bind("<Configure>", lambda e: self.render_soon())
+        root.bind_all("<MouseWheel>", self._wheel)
+        root.bind("<Control-f>", lambda e: self._focus_search())
+        root.bind("<Control-F>", lambda e: self._focus_search())
+        root.bind("<Escape>", lambda e: self._escape())
+        root.bind("<Map>", lambda e: self._set_visible(True) if e.widget is root else None)
+        root.bind("<Unmap>", lambda e: self._set_visible(False) if e.widget is root else None)
+        root.protocol("WM_DELETE_WINDOW", self._close)
+        self._poll()
+        self._tick()
+
+    # ------------------------------------------------------------ plumbing
+    def push(self, kind, data):            # any thread
+        self.inbox.put((kind, data))
+
+    def _poll(self):
+        try:
+            while True:
+                kind, d = self.inbox.get_nowait()
+                self._on(kind, d)
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        self.root.after(30 if self.visible else 250, self._poll)
+
+    def _on(self, kind, d):
+        if kind == "state":
+            self.S = d
+            self.render_soon()
+        elif kind == "toast":
+            self.toast(d)
+        elif kind == "art":
+            self.art.pop((d["kind"], d["key"]), None)
+            self.small.pop(d["key"], None)
+            self.tints.pop(d["key"], None)
+            self.render_soon()
+        elif kind == "art_path":
+            k, key, path = d
+            img = None
+            if path:
+                try:
+                    img = tk.PhotoImage(file=path)
+                except tk.TclError:
+                    img = None
+            self.art[(k, key)] = img
+            self.render_soon()
+        elif kind == "chat_msg":
+            self.add_chat(d)
+        elif kind == "chat_clear":
+            self.chat_remove("u" + d if d else None)
+        elif kind == "chat_delete":
+            if d:
+                self.chat_remove("m" + d)
+        elif kind == "chat_reset":
+            self.drop_chat()
+        elif kind == "goto":
+            self.go(d)
+        elif kind == "flash":
+            self._flash()
+        elif kind == "show":
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+            if IS_WIN:
+                try:
+                    ctypes.windll.user32.SetForegroundWindow(self.hwnd())
+                except Exception:
+                    pass
+        elif kind == "quit":
+            self.root.destroy()
+
+    def hwnd(self):
+        return ctypes.windll.user32.GetParent(self.root.winfo_id()) if IS_WIN else 0
+
+    def _set_visible(self, on):
+        self.visible = on
+        self.app.visible = on
+
+    def _close(self):
+        if self.app.tray_ok:
+            self.root.withdraw()
+            self._set_visible(False)
+            self.app.post("call", self.app.on_close)
+        else:
+            self.app.post("call", self.app.quit)
+
+    def _tick(self):
+        """Once a second: the on-air timecode and the sign-in countdown (text only, no redraw)."""
+        try:
+            self.app.focused = self.root.focus_displayof() is not None
+            if self.visible and self.S:
+                pg = self.pages["live"]
+                if self.tc_item and self.page == "live":
+                    pg.itemconfigure(self.tc_item, text=self.timecode())
+                if self.cd_item and self.page == "settings":
+                    self.pages["settings"].itemconfigure(self.cd_item, text=self.countdown())
+            self.root.after(1000, self._tick)
+        except tk.TclError:
+            pass
+
+    def art_img(self, kind, key):
+        v = self.art.get((kind, key), "missing")
+        if v == "missing":
+            self.art[(kind, key)] = "pending"
+            self.api.request_art(kind, key)
+            return None
+        return None if v == "pending" else v
+
+    def small_cover(self, key):
+        if key not in self.small:
+            img = self.art_img("cover", key)
+            self.small[key] = img.subsample(2) if img else None
+            if not img:
+                self.small.pop(key)
+        return self.small.get(key)
+
+    def tint(self, key, img):
+        """Average colour of a cover, sampled on a small grid (the Live panel is lit with it)."""
+        if key not in self.tints:
+            r = g = b = n = 0
+            w, h = img.width(), img.height()
+            for i in range(1, 9):
+                for j in range(1, 11):
+                    p = img.get(w * i // 9, h * j // 11)
+                    r, g, b, n = r + p[0], g + p[1], b + p[2], n + 1
+            self.tints[key] = "#%02x%02x%02x" % (r // n, g // n, b // n)
+        return self.tints[key]
+
+    # ------------------------------------------------------------ rendering
+    def render_soon(self, delay=16):
+        if not self._job:
+            self._job = self.root.after(delay, self._render)
+
+    def _render(self):
+        self._job = None
+        if not self.S:
+            return
+        if self.anim.busy:      # never cut a running animation short: draw right after it
+            self._job = self.root.after(40, self._render)
+            return
+        if not self.S["settings"].get("chat_anim", True) and self.animated:
+            self.animated = []      # stop playing; the emotes stay, as still images
+            self.emote_imgs = {k: v for k, v in self.emote_imgs.items() if v is not None}
+        if not self.S["settings"].get("chat") and (self.chat_box or self.chat_side or self.chat_msgs):
+            self.drop_chat()
+        self.draw_header()
+        self.draw_page(self.page)
+        if self.side_open:
+            self.draw_side()
+
+    def draw_page(self, name):
+        if name == "chat" and not self.chat_tab:
+            return
+        b = self.pages[name]
+        b.begin()
+        if name == "live":
+            self.tc_item = None
+        if name == "settings":
+            self.cd_item = None
+        h = getattr(self, "draw_" + name)(b, b.winfo_width())
+        b.end(h)
+
+    def go(self, page):
+        if page == self.page:
+            return
+        old, self.page = self.page, page
+        new = self.pages[page]
+        self.draw_header(animate_from=old)
+        new.place(x=0, y=px(10), relwidth=1, relheight=1)
+        tk.Misc.tkraise(new)
+        if self.side_open:
+            tk.Misc.tkraise(self.side)
+        self.pages[old].place_forget()
+        if self.S:
+            new.update_idletasks()
+            self.draw_page(page)
+        self.anim.run("page", 220, lambda e: new.place_configure(y=px(10) * (1 - e)))
+
+    def _empty_click(self, e):
+        b = e.widget
+        cur = b.find_withtag("current")
+        if cur and any(t.startswith("h") for t in b.gettags(cur[0])):
+            return
+        if self.side_open and b is not self.side:
+            self.close_side()
+
+    def _wheel(self, e):
+        w = self.root.winfo_containing(e.x_root, e.y_root)
+        if isinstance(w, tk.Text):
+            return            # the chat scrolls itself
+        while w is not None and not isinstance(w, Board):
+            w = w.master
+        if w is not None:
+            w.wheel(e.delta)
+
+    def _focus_search(self):
+        self.go("games")
+        self.root.after(30, lambda: (self.e_search.focus_set(), self.e_search.select_range(0, "end")))
+
+    def _escape(self):
+        if self.side_open:
+            self.close_side()
+        elif self.root.focus_get() is self.e_search:
+            self.e_search.set("")
+            self._search()
+            self.root.focus_set()
+
+    def _search(self):
+        q = self.e_search.get().strip().lower()
+        if q != self.q:
+            self.q = q
+            self.draw_page("games")
+
+    # ------------------------------------------------------------ header
+    def draw_header(self, animate_from=None):
+        S, hb = self.S, self.header
+        if not S:
+            return
+        W = hb.winfo_width()
+        hb.begin()
+        hb.create_line(0, px(55), W, px(55), fill=C["line"])
+        on, cur = S["settings"]["detection"], S["current"]
+        hb.dot(px(32), px(28), C["live"] if cur else (C["dim"] if on else C["faint"]))
+        hb.text(px(46), px(28), "Game Changer", "brand", anchor="w")
+        x = px(206)
+        tabs = {}
+        names = (("live", "Live"), ("games", "Games")) + ((("chat", "Chat"),) if self.chat_tab else ()) + (
+            ("settings", "Settings"),)
+        for name, label in names:
+            w = F["b"].measure(label) + px(28) + (px(20) if name == "chat" else 0)
+            tabs[name] = (x, w)
+            x += w + px(4)
+        def pill_at(n):
+            tx, tw = tabs.get(n, tabs["live"])
+            return tx, px(10), tx + tw, px(46)
+        pill = rrect(hb, *pill_at(self.page), px(10), fill=C["raised"], outline=C["raised"])
+        if animate_from in tabs:
+            a, c = pill_at(animate_from), pill_at(self.page)
+            ref = [pill]
+
+            def step(e):
+                hb.delete(ref[0])
+                ref[0] = rrect(hb, *[a[i] + (c[i] - a[i]) * e for i in range(4)], px(10), fill=C["raised"],
+                               outline=C["raised"])
+                hb.tag_lower(ref[0], "tab")
+            self.anim.run("tabs", 220, step)
+        for name, (tx, tw) in tabs.items():
+            t = hb.tag()
+            label = {"live": "Live", "games": "Games", "chat": "Chat", "settings": "Settings"}[name]
+            hit = hb.create_rectangle(tx, px(10), tx + tw, px(46), fill="", outline="", tags=(t, "tab"))
+            lw = tw - (px(20) if name == "chat" else 0)
+            hb.text(tx + lw / 2, px(28), label, "b", fill=C["text"] if name == self.page else C["muted"],
+                    anchor="center", tags=(t, "tab"))
+            if name == "chat":      # close the Chat tab
+                xt = hb.tag()
+                hb.create_rectangle(tx + tw - px(30), px(16), tx + tw - px(6), px(40), fill="", outline="",
+                                    tags=(xt, "tab"))
+                glyph(hb, "x", tx + tw - px(18), px(28), C["dim"], tags=(xt, "tab"), s=px(14))
+                hb.hot(xt, self.close_chat_tab)
+            if name == "settings" and (not S["twitch"]["connected"] or S["update"]):
+                hb.dot(tx + tw - px(8), px(22), C["amber"], r=3, tags=(t, "tab"))
+            hb.hot(t, lambda n=name: self.go(n))
+        sx = W - px(32) - px(36)
+        hb.switch(sx, px(18), on, lambda: self.api.set_detection(not on))
+        hb.text(sx - px(12), px(20), "Game detection", "sb", anchor="e")
+        hb.text(sx - px(12), px(38), "Off" if not on else ("On air" if cur else "Watching for games"), "xs",
+                fill=C["dim"], anchor="e")
+        hb.end(0)
+
+    # ------------------------------------------------------------ live
+    def live_game(self):
+        cur = self.S["current"]
+        return next((g for g in self.S["games"] if g["name"] == cur), None) if cur else None
+
+    def timecode(self):
+        since = self.S.get("on_air_since")
+        if not since:
+            return ""
+        s = max(0, int(time.time() - since))
+        return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
+
+    def draw_live(self, b, W):
+        S = self.S
+        x1, x2, y = px(40), W - px(40), px(28)
+        st = S["setup"]
+        if not (st["twitch"] and st["games"] and st["detection"]):
+            y = self.draw_setup(b, x1, y, x2) + px(16)
+        y = self.draw_onair(b, x1, y, x2) + px(16)
+
+        chat_on, tw_on = S["settings"].get("chat"), S["twitch"]["connected"]
+        rx = x2 - px(400)
+        lx2 = rx - px(16)
+        if S["settings"].get("activity"):    # chat and activity side by side, the switches below
+            ph = px(380)
+            self.draw_chat_box(b, x1, y, lx2, y + ph, chat_on, tw_on)
+            self.draw_events(b, rx, y, x2, y + ph)
+            y += ph + px(16)
+            y = self.draw_streaming(b, x1, y, x2) + px(16)
+        else:
+            ph = max(self.stream_h(), px(380) if chat_on and tw_on else 0)
+            self.draw_chat_box(b, x1, y, lx2, y + ph, chat_on, tw_on)
+            self.draw_streaming(b, rx, y, x2, ph)
+            y += ph + px(16)
+        return y + px(24)
+
+    def stream_h(self):
+        return px(48) + px(64) * 3 + px(124)
+
+    def draw_streaming(self, b, x1, y, x2, h=None):
+        h = h or self.stream_h()
+        b.panel(x1, y, x2, y + h)
+        b.text(x1 + px(20), y + px(28), "While streaming", "b", anchor="w")
+        rows = (("back_to_chatting", "Back to Just Chatting", "When you close a game"),
+                ("live_only", "Only while I'm live", "Nothing changes while you're offline"),
+                ("notifications", "Notifications", "Silent, when the window isn't in front"))
+        yy = self.toggle_rows(b, x1, y + px(48), x2, rows, first_line=False)
+        b.create_line(x1 + 1, yy, x2 - 1, yy, fill=C["line"])
+        b.text(x1 + px(20), yy + px(24), "Title when a game closes", "b", anchor="w")
+        saved = self.S["settings"].get("fixed_title") or ""
+        if saved != self.fixed_seen:      # only when the setting itself changed: never wipes what you're typing
+            self.fixed_seen = saved
+            self.e_fixed.set(saved)
+        typed = self.e_fixed.get().strip()
+        if self.fixed_err:
+            sub, col = self.fixed_err, C["red"]
+        elif typed != saved:
+            sub, col = "Press Enter or Save", C["amber"]
+        else:
+            sub, col = ("Always goes back to this" if saved else "Goes back to your title from before the game"), C["dim"]
+        b.text(x1 + px(20), yy + px(44), fit_text(sub, F["s"], x2 - x1 - px(40)), "s", fill=col, anchor="w")
+        bw = b.button(x2 - px(20), yy + px(64), "Save", self._save_fixed, "secondary", h=40, anchor="ne",
+                      under=C["panel"])
+        self.field_box(b, x1 + px(20), yy + px(64), x2 - px(20) - bw - px(8), self.e_fixed)
+        return y + h
+
+    def _save_fixed(self):
+        r = self.api.set_setting("fixed_title", self.e_fixed.get())
+        self.fixed_err = r.get("error")
+        if not self.fixed_err:
+            self.S["settings"]["fixed_title"] = self.e_fixed.get().strip()
+            self.root.focus_set()
+        self.render_soon()
+
+    def draw_chat_box(self, b, x1, y1, x2, y2, chat_on, tw_on):
+        """Your chat on the Live tab. Clicking it opens the full chat as a sidebar."""
+        b.panel(x1, y1, x2, y2)
+        t = b.tag()
+        b.text(x1 + px(20), y1 + px(28), "Chat" if chat_on else "Twitch chat", "b", anchor="w", tags=(t,))
+        if not chat_on or not tw_on:
+            msg = "Read your chat right here, with 7TV and BetterTTV emotes and badges"
+            b.text(x1 + px(20), y1 + px(60), msg, "t", fill=C["dim"], anchor="w")
+            if not tw_on:
+                b.button(x1 + px(20), y1 + px(88), "Connect Twitch", lambda: self.go("settings"), "secondary", h=32,
+                         under=C["panel"])
+            else:
+                b.button(x1 + px(20), y1 + px(88), "Turn on chat", lambda: self._toggle("chat", True), "primary", h=32,
+                         under=C["panel"])
+            return
+        sub, col = self.chat_status()
+        b.text(x1 + px(20) + F["b"].measure("Chat") + px(12), y1 + px(28), sub, "s", fill=col, anchor="w", tags=(t,))
+        b.hot(t, self.open_chat)
+        b.button(x2 - px(12), y1 + px(12), "Open", self.open_chat, "ghost", h=32, anchor="ne", under=C["panel"])
+        b.create_line(x1 + 1, y1 + px(56), x2 - 1, y1 + px(56), fill=C["line"])
+        b.widget(self.chat_preview(), x1 + px(1), y1 + px(57), x2 - x1 - px(2), y2 - y1 - px(64))
+
+    KIND = {"follow": ("Follow", "#7ab8ff"), "sub": ("Sub", "#9b7bff"), "gift": ("Gift", "#e879a9"), "raid": ("Raid", "#e8ad3d"),
+            "cheer": ("Cheer", "#43d394"), "note": ("Note", "#a3a3ad")}
+
+    def draw_events(self, b, x1, y, x2, y2):
+        S = self.S
+        ask = S["twitch"]["connected"] and not S["twitch"].get("followers_ok")
+        b.panel(x1, y, x2, y2)
+        b.text(x1 + px(20), y + px(28), "Stream activity", "b", anchor="w")
+        yy = y + px(76)
+        if ask:   # signed in before followers were part of the app: one more approval on twitch.tv
+            b.button(x2 - px(12), y + px(12), "Allow", self.api.connect, "twitch", h=32, anchor="ne", under=C["panel"])
+            b.text(x1 + px(20), y + px(64), fit_text("New followers need one more Twitch permission", F["s"],
+                                                      x2 - x1 - px(40)), "s", fill=C["amber"], anchor="w")
+            yy += px(28)
+        b.create_line(x1 + 1, yy - px(24), x2 - 1, yy - px(24), fill=C["line"])
+        evs = S["events"][:max(0, (y2 - yy) // px(36))]
+        if not evs:
+            msg = ("Connect Twitch in Settings to see followers, subs, raids and cheers" if not S["twitch"]["connected"]
+                   else "New followers, subs, gifted subs, raids and cheers show up here as they happen")
+            b.text(x1 + px(20), yy - px(8), msg, "t", fill=C["dim"], anchor="nw", width=x2 - x1 - px(40))
+            return y2
+        for e in evs:
+            label, col = self.KIND.get(e["kind"], self.KIND["note"])
+            b.text(x1 + px(20), yy, time.strftime("%H:%M", time.localtime(e["t"])), "monos", fill=C["dim"], anchor="w")
+            w = F["xs"].measure(label) + px(16)
+            rrect(b, x1 + px(80), yy - px(11), x1 + px(80) + w, yy + px(11), px(6), fill=mix(C["panel"], col, .18),
+                  outline=mix(C["panel"], col, .18))
+            b.text(x1 + px(80) + w / 2, yy, label, "xs", fill=col, anchor="center")
+            text = e["text"] + (f"  ·  {e['msg']}" if e.get("msg") else "")
+            b.text(x1 + px(80) + w + px(12), yy, fit_text(text, F["t"], x2 - x1 - w - px(116)), "t", anchor="w")
+            yy += px(36)
+        return y2
+
+    def toggle_rows(self, b, x1, y, x2, rows, first_line=True, rh=64):
+        for i, (key, title, sub) in enumerate(rows):
+            if i or first_line:
+                b.create_line(x1 + 1, y, x2 - 1, y, fill=C["line"])
+            b.text(x1 + px(20), y + px(rh / 2 - 9), title, "b", anchor="w")
+            b.text(x1 + px(20), y + px(rh / 2 + 10), sub, "s", fill=C["dim"], anchor="w")
+            on = bool(self.S["settings"].get(key))
+            b.switch(x2 - px(20) - px(36), y + px(rh / 2 - 10), on, lambda k=key, v=on: self._toggle(k, not v))
+            y += px(rh)
+        return y
+
+    def _toggle(self, key, value):
+        self.S["settings"][key] = value
+        self.api.set_setting(key, value)
+
+    def draw_setup(self, b, x1, y, x2):
+        S, st = self.S, self.S["setup"]
+        h = px(128)
+        b.panel(x1, y, x2, y + h)
+        b.text(x1 + px(24), y + px(28), "Finish setting up", "h2")
+        b.text(x1 + px(24), y + px(54), "Three steps, then your category follows your game", "s", fill=C["dim"],
+               width=px(220))
+        n = len(S["games"])
+        steps = [
+            (st["twitch"], "Connect Twitch", f"Signed in as {S['twitch']['login']}" if st["twitch"]
+             else "Approve once on twitch.tv", "Connect", self.api.connect),
+            (st["games"], "Find your games", f"{n} game{'' if n == 1 else 's'} found" if n
+             else ("Scanning…" if S["scanning"] else "Scan this PC"), None if S["scanning"] else "Scan", self.api.scan),
+            (st["detection"], "Turn on detection", "Watching for games" if st["detection"]
+             else "Switches your category", "Turn on", lambda: self.api.set_detection(True)),
+        ]
+        cx = x1 + px(288)
+        cw = (x2 - cx) / 3
+        nxt = False
+        for i, (done, title, sub, act, fn) in enumerate(steps):
+            sx = cx + cw * i
+            b.create_line(sx, y + 1, sx, y + h - 1, fill=C["line"])
+            ox, oy = sx + px(36), y + px(32)
+            if done:
+                b.dot(ox, oy, C["live"], r=12)
+                glyph(b, "check", ox, oy, C["bg"], s=px(14))
+            else:
+                b.create_oval(ox - px(12), oy - px(12), ox + px(12), oy + px(12), outline=C["line2"], width=px(1.5))
+                b.text(ox, oy, str(i + 1), "sb", fill=C["muted"], anchor="center")
+            b.text(sx + px(60), oy, title, "b", anchor="w")
+            b.text(sx + px(60), oy + px(26), sub, "s", fill=C["live"] if done else C["dim"], anchor="w")
+            if not done and act and not nxt:
+                nxt = True
+                b.button(sx + px(60), oy + px(46), act, fn, "primary", h=32, under=C["panel"])
+        return y + h
+
+    def draw_onair(self, b, x1, y, x2):
+        S = self.S
+        on, g = S["settings"]["detection"], self.live_game()
+        h = px(272)
+        cover = self.art_img("cover", g["key"]) if g else None
+        if cover:
+            # the panel is lit by the cover's own colour, fading out to the right
+            tint = mix(C["panel"], self.tint(g["key"], cover), .30)
+            rrect(b, x1, y, x2, y + h, px(16), fill=C["panel"], outline="")
+            steps = 48
+            span = (x2 - x1) * .85
+            for i in range(steps):
+                xa = x1 + px(16) + span * i / steps
+                b.create_rectangle(xa, y + 1, xa + span / steps + 1, y + h - 1, outline="",
+                                   fill=mix(tint, C["panel"], i / steps))
+            b.create_rectangle(x1 + 1, y + px(16), x1 + px(17), y + h - px(16), outline="", fill=tint)
+            rrect(b, x1 + 1, y + 1, x1 + px(34), y + h - 1, px(16), fill=tint, outline="")
+            border = rrect(b, x1, y, x2, y + h, px(16), fill="", outline=C["line"])
+            under = tint
+        else:
+            border = b.panel(x1, y, x2, y + h)
+            under = C["panel"]
+        self.onair_border = border
+        px1, py1 = x1 + px(24), y + px(24)
+        cw, ch = ART_SIZES[1], ART_SIZES[2]
+        if cover:
+            b.create_image(px1, py1, image=cover, anchor="nw")
+            mask_corners(b, px1, py1, px1 + cw, py1 + ch, px(12), under)
+        else:
+            rrect(b, px1, py1, px1 + cw, py1 + ch, px(12), fill=C["panel2"], outline=C["panel2"])
+            if g:
+                b.text(px1 + cw / 2, py1 + ch / 2, initial_of(g["name"]), "init", fill=C["initial"], anchor="center")
+            else:
+                glyph(b, "pad", px1 + cw / 2, py1 + ch / 2, C["faint"], s=px(40))
+        tx = px1 + cw + px(32)
+        tw = x2 - px(24) - tx
+        ty = y + px(40)
+        if S["settings"].get("viewers") and S["twitch"]["connected"]:
+            st = S.get("stream")
+            if st is None:
+                b.text(x2 - px(24), ty, "Checking viewers…", "s", fill=C["dim"], anchor="e")
+            elif st["live"]:
+                n = st["viewers"]
+                label = f"{n:,} viewer{'' if n == 1 else 's'}"
+                b.text(x2 - px(24), ty, label, "mono", fill=C["text"], anchor="e")
+                lx = x2 - px(24) - F["mono"].measure(label) - px(12)
+                b.text(lx, ty, "Live on Twitch", "sb", fill=C["red"], anchor="e")
+                b.dot(lx - F["sb"].measure("Live on Twitch") - px(10), ty, C["red"])
+            else:
+                b.text(x2 - px(24), ty, "Offline on Twitch", "s", fill=C["dim"], anchor="e")
+        if not on:
+            b.dot(tx + px(4), ty, C["faint"])
+            b.text(tx + px(18), ty, "Detection is off", "sb", fill=C["dim"], anchor="w")
+        elif g:
+            b.dot(tx + px(4), ty, C["live"])
+            b.text(tx + px(18), ty, "On air", "sb", fill=C["live"], anchor="w")
+            self.tc_item = b.text(tx + px(18) + F["sb"].measure("On air") + px(10), ty, self.timecode(), "mono",
+                                  fill=C["muted"], anchor="w")
+        else:
+            b.dot(tx + px(4), ty, C["dim"])
+            b.text(tx + px(18), ty, "Idle", "sb", fill=C["dim"], anchor="w")
+        if g:
+            b.text(tx, ty + px(20), fit_text(g["name"], F["game"], tw), "game")
+            px_ = tx
+            for p in g["platforms"]:
+                img = self.icons(PLATFORM_ICON.get(p, "p_other"))
+                if img:
+                    b.create_image(px_ + px(8), ty + px(78), image=img)
+                    px_ += px(22)
+                b.text(px_, ty + px(78), plat_name(p), "s", fill=C["dim"], anchor="w")
+                px_ += F["s"].measure(plat_name(p)) + px(16)
+        else:
+            title = "Turn on game detection to switch categories automatically" if not on else (
+                S["current"] or "Waiting for a game")
+            b.text(tx, ty + px(24), title, "h1", fill=C["muted"], width=tw)
+            if on:
+                b.text(tx, ty + px(78), "Start a game and your category switches to it", "s", fill=C["dim"], anchor="w")
+        ly = y + px(152)
+        b.create_line(tx, ly, x2 - px(24), ly, fill=mix(C["line"], C["line2"], .5))
+        cy = ly + px(42)
+        rrect(b, tx, cy - px(18), tx + px(36), cy + px(18), px(8), fill=C["twitch_bg"], outline=C["twitch_bg"])
+        ti = self.icons("twitch_btn") or self.icons("twitch")
+        if ti:
+            b.create_image(tx + px(18), cy, image=ti)
+        c, tw_ = S["category"], S["twitch"]
+        b.text(tx + px(52), cy - px(9), "Twitch category", "xs", fill=C["dim"], anchor="w")
+        b.text(tx + px(52), cy + px(10), (c.get("name") or "Unknown") if tw_["connected"] else "Not connected", "b",
+               anchor="w")
+        if not tw_["connected"]:
+            txt, col = "Connect Twitch in Settings", C["amber"]
+        elif S["live_wait"]:
+            txt = "Waiting for you to go live" if S["live_wait"] == "offline" else "Can't check if you're live, retrying"
+            col = C["amber"]
+        elif c.get("busy"):
+            txt, col = "Updating…", C["muted"]
+        elif c.get("error"):
+            txt, col = c["error"], C["red"]
+        elif c.get("kept"):
+            txt, col = "You picked this on Twitch, so it stays", C["dim"]
+        else:
+            txt, col = (f"Synced {c['ago']}" if c.get("ago") else "Changes when a game starts"), C["dim"]
+        t = b.tag()
+        b.text(x2 - px(24), cy, txt, "s", fill=col, anchor="e", tags=(t,))
+        if not tw_["connected"]:
+            b.hot(t, lambda: self.go("settings"))
+        if g and g.get("profile"):
+            prof = g["profile"]
+            yy, xx = cy + px(42), tx
+            b.text(xx, yy, "Profile", "xs", fill=C["dim"], anchor="w")
+            xx += F["xs"].measure("Profile") + px(8)
+            if prof.get("title"):
+                s = fit_text(prof["title"], F["s"], x2 - px(24) - xx - px(160))
+                b.text(xx, yy, s, "s", fill=C["muted"], anchor="w")
+                xx += F["s"].measure(s) + px(8)
+            for tag in prof.get("tags") or []:
+                w = F["xs"].measure(tag) + px(16)
+                if xx + w > x2 - px(24):
+                    break
+                rrect(b, xx, yy - px(11), xx + w, yy + px(11), px(6), fill=C["raised"], outline=C["raised"])
+                b.text(xx + w / 2, yy, tag, "xs", fill=C["muted"], anchor="center")
+                xx += w + px(6)
+        return y + h
+
+    def _flash(self):
+        """A game was detected: the On-air panel's edge lights up green, then fades back."""
+        if self.page != "live" or not getattr(self, "onair_border", None):
+            return
+        b, item = self.pages["live"], self.onair_border
+        self.anim.run("flash", 900, lambda e: b.itemconfigure(item, outline=mix(C["live"], C["line"], e)))
+
+    # ------------------------------------------------------------ games
+    def platform_counts(self):
+        c = {}
+        for g in self.S["games"]:
+            for p in g["platforms"]:
+                c[p] = c.get(p, 0) + 1
+        return [("All", len(self.S["games"]))] + sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    def draw_games(self, b, W):
+        S = self.S
+        x1, x2, y = px(40), W - px(40), px(28)
+        if self.show_hidden and not S["hidden"]:   # the last hidden game was restored
+            self.show_hidden = False
+        b.text(x1, y, "Games", "h1")
+        n = len(S["games"])
+        plats = len({p for g in S["games"] for p in g["platforms"]})
+        listed = [g for g in S["games"] if (not self.q or self.q in g["name"].lower())
+                  and (self.platform == "All" or self.platform in g["platforms"])]
+        if self.show_hidden:
+            sub = "Hidden games are never tracked. Restore one, then scan again to bring it back"
+        elif not n:
+            sub = "No games yet, scan your PC to find them"
+        elif len(listed) != n:
+            sub = f"Showing {len(listed)} of {n} games"
+        else:
+            sub = f"{n} game{'' if n == 1 else 's'} on {plats} platform{'' if plats == 1 else 's'}"
+        b.text(x1, y + px(44), sub, "s", fill=C["dim"])
+        scanning = S["scanning"]
+        w = b.button(x2, y + px(8), (S["scan_label"] or "Scanning…") if scanning else "Scan for games",
+                     self.api.scan, "primary", icon=None if scanning else "scan", anchor="ne", disabled=scanning)
+        b.button(x2 - w - px(12), y + px(8), "Add game", self.open_add, "secondary", icon="plus", anchor="ne")
+
+        # toolbar: search, platform filters, list/grid switch
+        ty = y + px(80)
+        rrect(b, x1, ty, x1 + px(240), ty + px(36), px(10), fill=C["panel2"], outline=C["line2"])
+        si = self.icons("search")
+        if si:
+            b.create_image(x1 + px(20), ty + px(18), image=si)
+        b.widget(self.e_search, x1 + px(36), ty + px(8), px(150), px(20))
+        if not self.q:
+            kw = F["monos"].measure("Ctrl F") + px(10)
+            rrect(b, x1 + px(232) - kw, ty + px(8), x1 + px(232), ty + px(28), px(5), fill=C["panel"], outline=C["line2"])
+            b.text(x1 + px(232) - kw / 2, ty + px(18), "Ctrl F", "monos", fill=C["dim"], anchor="center")
+        seg_x = x2 - px(72)
+        rrect(b, seg_x, ty, x2, ty + px(36), px(10), fill=C["panel"], outline=C["line2"], tags=("segbg",))
+        grid = S["settings"].get("view") != "list"
+        kx = seg_x + px(4) + (px(32) if grid else 0)
+        knob = rrect(b, kx, ty + px(4), kx + px(32), ty + px(32), px(7), fill=C["raised"], outline=C["raised"])
+        for i, mode in enumerate(("list", "grid")):
+            t = b.tag()
+            bx = seg_x + px(4) + px(32) * i
+            b.create_rectangle(bx, ty + px(4), bx + px(32), ty + px(32), fill="", outline="", tags=(t,))
+            glyph(b, mode, bx + px(16), ty + px(18), C["text"] if (mode == "grid") == grid else C["dim"], tags=(t,),
+                  s=px(16))
+            b.hot(t, lambda m=mode: self._set_view(b, knob, m, seg_x, ty))
+
+        chips = self.platform_counts()
+        if not any(c[0] == self.platform for c in chips):
+            self.platform = "All"
+        if S["hidden"]:
+            chips.append(("__hidden", len(S["hidden"])))
+        cx, cy = x1 + px(252), ty
+        limit = seg_x - px(12)
+        boxes = []
+        for name, count in chips:
+            label = "Hidden" if name == "__hidden" else ("All" if name == "All" else plat_name(name))
+            img = None if name in ("All", "__hidden") else self.icons(PLATFORM_ICON.get(name, "p_other"))
+            w = px(24) + (px(22) if img else 0) + F["b"].measure(label) + px(8) + F["monos"].measure(str(count))
+            if cx + w > limit and cx > x1 + px(252):
+                cx, cy = x1 + px(252), cy + px(44)
+            boxes.append((name, label, img, count, cx, cy, w))
+            cx += w + px(4)
+        sel = "__hidden" if self.show_hidden else self.platform
+        selbox = next((bx for bx in boxes if bx[0] == sel), boxes[0])
+        pill = rrect(b, selbox[4], selbox[5], selbox[4] + selbox[6], selbox[5] + px(36), px(10), fill=C["raised"],
+                     outline=C["raised"])
+        for name, label, img, count, bx, by, w in boxes:
+            t = b.tag()
+            b.create_rectangle(bx, by, bx + w, by + px(36), fill="", outline="", tags=(t, "chip"))
+            xx = bx + px(12)
+            if img:
+                b.create_image(xx + px(8), by + px(18), image=img, tags=(t,))
+                xx += px(22)
+            on = name == sel
+            b.text(xx, by + px(18), label, "b", fill=C["text"] if on else C["muted"], anchor="w", tags=(t,))
+            xx += F["b"].measure(label) + px(8)
+            b.text(xx, by + px(18), str(count), "monos", fill=C["dim"], anchor="w", tags=(t,))
+            b.hot(t, lambda nm=name, box=(bx, by, w): self._pick_chip(b, pill, selbox, box, nm))
+        y = cy + px(56)
+
+        if self.show_hidden:
+            return self.draw_hidden(b, x1, y, x2)
+        if not listed:
+            if n:
+                return self.empty(b, x1, y, x2, "No games match", "Try a different search or platform")
+            return self.empty(b, x1, y, x2, "No games yet", "Scan this PC to find what's installed",
+                              ("Scan for games", self.api.scan))
+        return self.draw_grid(b, listed, x1, y, x2) if grid else self.draw_list(b, listed, x1, y, x2)
+
+    def _pick_chip(self, b, pill, a, box, name):
+        if name == "__hidden":
+            self.show_hidden = True
+        else:
+            self.show_hidden, self.platform = False, name
+        ax, ay, aw = a[4], a[5], a[6]
+        bx, by, bw = box
+
+        def step(e):
+            x, y_, w = ax + (bx - ax) * e, ay + (by - ay) * e, aw + (bw - aw) * e
+            b.delete(pill_ref[0])
+            pill_ref[0] = rrect(b, x, y_, x + w, y_ + px(36), px(10), fill=C["raised"], outline=C["raised"])
+            b.tag_lower(pill_ref[0], "chip")
+        pill_ref = [pill]
+        self.anim.run("chip", 200, step, done=lambda: self.draw_page("games"))
+
+    def _set_view(self, b, knob, mode, seg_x, ty):
+        if (self.S["settings"].get("view") != "list") == (mode == "grid"):
+            return
+        self.S["settings"]["view"] = mode
+        a, c = (0, 1) if mode == "grid" else (1, 0)
+        ref = [knob]
+
+        def step(e):
+            x = seg_x + px(4) + px(32) * (a + (c - a) * e)
+            b.delete(ref[0])
+            ref[0] = rrect(b, x, ty + px(4), x + px(32), ty + px(32), px(7), fill=C["raised"], outline=C["raised"])
+            b.tag_raise(ref[0], "segbg")
+        self.anim.run("seg", 180, step, done=lambda: self.draw_page("games"))
+        self.api.set_setting("view", mode)
+
+    def empty(self, b, x1, y, x2, title, sub, action=None):
+        cx = (x1 + x2) / 2
+        b.text(cx, y + px(60), title, "h2", anchor="center")
+        b.text(cx, y + px(88), sub, "s", fill=C["dim"], anchor="center")
+        if action:
+            w = F["b"].measure(action[0]) + px(28)
+            b.button(cx - w / 2, y + px(116), action[0], action[1], "primary")
+        return y + px(200)
+
+    def draw_grid(self, b, games, x1, y, x2):
+        cw, ch = ART_SIZES[1], ART_SIZES[2]
+        avail = x2 - x1
+        cols = max(1, int((avail + px(16)) // (cw + px(16))))
+        gap = (avail - cols * cw) / (cols - 1) if cols > 1 else 0   # columns fill the row
+        row_h = ch + px(64)
+        for i, g in enumerate(games):
+            x = x1 + (i % cols) * (cw + gap)
+            yy = y + (i // cols) * row_h
+            self.card(b, g, x, yy, cw, ch)
+        rows = (len(games) + cols - 1) // cols
+        return y + rows * row_h + px(24)
+
+    def card(self, b, g, x, y, cw, ch):
+        key = g["key"]
+        t, tools = b.tag(), b.tag()
+        img = self.art_img("cover", key)
+        if img:
+            b.create_image(x, y, image=img, anchor="nw", tags=(t,))
+            mask_corners(b, x, y, x + cw, y + ch, px(12), C["bg"], tags=(t,))
+        else:
+            rrect(b, x, y, x + cw, y + ch, px(12), fill=C["panel2"], outline=C["panel2"], tags=(t,))
+            b.text(x + cw / 2, y + ch * .45, initial_of(g["name"]), "init", fill=C["initial"], anchor="center", tags=(t,))
+            b.text(x + cw / 2, y + ch - px(26), g["name"], "xs", fill=C["dim"], anchor="center", justify="center",
+                   width=cw - px(24), tags=(t,))
+        ring = rrect(b, x, y, x + cw, y + ch, px(12), fill="", outline=C["line"], tags=(t,))
+        if g.get("profile"):
+            w = F["xs"].measure("Profile") + px(16)
+            rrect(b, x + px(8), y + px(8), x + px(8) + w, y + px(30), px(8), fill="#0b0b0d", outline="#0b0b0d", tags=(t,))
+            b.text(x + px(8) + w / 2, y + px(19), "Profile", "xs", fill=C["text"], anchor="center", tags=(t,))
+        if g["playing"]:
+            w = F["xs"].measure("Playing") + px(28)
+            rrect(b, x + px(8), y + ch - px(30), x + px(8) + w, y + ch - px(8), px(8), fill=C["live_bg"],
+                  outline=C["live_bg"], tags=(t,))
+            b.dot(x + px(18), y + ch - px(19), C["live"], r=3, tags=(t,))
+            b.text(x + px(26), y + ch - px(19), "Playing", "xs", fill=C["live"], anchor="w", tags=(t,))
+        # hover tools: hidden until the pointer is on the card
+        tool_tags = (t, tools, "tool")
+        b.icon_button(x + cw - px(72), y + px(8), "edit", lambda: self.open_game(key, True), 28, fill="#0b0b0d",
+                      color=C["text"], tags=tool_tags)
+        b.icon_button(x + cw - px(38), y + px(8), "hide_row", lambda: self.api.hide(key), 28, fill="#0b0b0d",
+                      tags=tool_tags)
+        if not g["playing"]:
+            pt = b.tag()
+            r = px(22)
+            cxp, cyp = x + cw - px(32), y + ch - px(32)
+            disc = b.create_oval(cxp - r, cyp - r, cxp + r, cyp + r, fill=C["btn"], outline="", tags=(pt, t, tools, "tool"))
+            glyph(b, "play", cxp + px(1), cyp, C["bg"], tags=(pt, t, tools, "tool"), s=px(20))
+            b.hot(pt, lambda: self.api.play(key), disc, C["btn"], C["btn_hi"])
+        b.itemconfigure(tools, state="hidden")
+        b.text(x, y + ch + px(12), fit_text(g["name"], F["b"], cw), "b", tags=(t,))
+        b.text(x, y + ch + px(32), fit_text(plat_line(g), F["s"], cw), "s", fill=C["dim"], tags=(t,))
+
+        def enter():
+            b.itemconfigure(tools, state="normal")
+            b.itemconfigure(ring, outline=C["line2"])
+
+        def leave():
+            b.itemconfigure(tools, state="hidden")
+            b.itemconfigure(ring, outline=C["line"])
+
+        def click():
+            cur = b.find_withtag("current")
+            if not (cur and "tool" in b.gettags(cur[0])):
+                self.open_game(key)
+        b.hot(t, click, enter=enter, leave=leave)
+
+    def draw_list(self, b, games, x1, y, x2):
+        rh = px(60)
+        b.create_line(x1, y, x2, y, fill=C["line"])
+        for g in games:
+            key = g["key"]
+            t, tools = b.tag(), b.tag()
+            bg = b.create_rectangle(x1, y + 1, x2, y + rh, fill=C["bg"], outline="", tags=(t,))
+            b.create_line(x1, y + rh, x2, y + rh, fill=C["line"], tags=(t,))
+            tx, ty = x1 + px(12), y + px(10)
+            ic = self.art_img("icon", key)
+            rrect(b, tx, ty, tx + px(40), ty + px(40), px(8), fill=C["panel2"], outline=C["panel2"], tags=(t,))
+            if ic:
+                b.create_image(tx + px(20), ty + px(20), image=ic, tags=(t,))
+            else:
+                b.text(tx + px(20), ty + px(20), initial_of(g["name"]), "sb", fill=C["dim"], anchor="center", tags=(t,))
+            meta = plat_line(g) + (" · Profile" if g.get("profile") else "")
+            b.text(tx + px(56), y + px(21), fit_text(g["name"], F["b"], x2 - tx - px(300)), "b", anchor="w", tags=(t,))
+            b.text(tx + px(56), y + px(40), meta, "s", fill=C["dim"], anchor="w", tags=(t,))
+            ax = x2 - px(12)
+            tool_tags = (t, tools, "tool")
+            for name, fn in (("hide_row", lambda k=key: self.api.hide(k)), ("edit", lambda k=key: self.open_game(k, True))) + (
+                    () if g["playing"] else (("play", lambda k=key: self.api.play(k)),)):
+                ax -= px(32)
+                b.icon_button(ax, y + px(14), name, fn, 32, color=C["text"] if name == "play" else None, tags=tool_tags,
+                              under=C["hover"])
+                ax -= px(4)
+            b.itemconfigure(tools, state="hidden")
+            if g["playing"]:
+                b.dot(ax - px(80), y + rh / 2, C["live"], r=3, tags=(t,))
+                b.text(ax - px(72), y + rh / 2, "Playing", "sb", fill=C["live"], anchor="w", tags=(t,))
+
+            def enter(bg=bg, tools=tools):
+                b.itemconfigure(bg, fill=C["hover"])
+                b.itemconfigure(tools, state="normal")
+
+            def leave(bg=bg, tools=tools):
+                b.itemconfigure(bg, fill=C["bg"])
+                b.itemconfigure(tools, state="hidden")
+
+            def click(key=key):
+                cur = b.find_withtag("current")
+                if not (cur and "tool" in b.gettags(cur[0])):
+                    self.open_game(key)
+            b.hot(t, click, enter=enter, leave=leave)
+            y += rh
+        return y + px(24)
+
+    def draw_hidden(self, b, x1, y, x2):
+        names = self.S["hidden"]
+        if not names:
+            return self.empty(b, x1, y, x2, "Nothing hidden", "Hover a game and click the eye icon to hide it")
+        rh = px(60)
+        b.create_line(x1, y, x2, y, fill=C["line"])
+        for name in names:
+            b.create_line(x1, y + rh, x2, y + rh, fill=C["line"])
+            rrect(b, x1 + px(12), y + px(10), x1 + px(52), y + px(50), px(8), fill=C["panel2"], outline=C["panel2"])
+            hi = self.icons("hidden")
+            if hi:
+                b.create_image(x1 + px(32), y + px(30), image=hi)
+            b.text(x1 + px(68), y + rh / 2, fit_text(name, F["b"], x2 - x1 - px(240)), "b", anchor="w")
+            b.button(x2 - px(12), y + px(14), "Restore", lambda n=name: self.api.restore(n), icon="restore", h=32,
+                     anchor="ne")
+            y += rh
+        return y + px(24)
+
+    # ------------------------------------------------------------ side panel (one game, or add a game)
+    def open_game(self, key, focus=False):
+        g = next((g for g in self.S["games"] if g["key"] == key), None)
+        if not g:
+            return
+        self.drawer = key
+        self.errors = {}
+        prof = g.get("profile") or {}
+        self.e_title.set(prof.get("title", ""))
+        self.e_tags.set(", ".join(prof.get("tags") or []))
+        self.open_side()
+        if focus:
+            self.root.after(240, self.e_title.focus_set)
+
+    def open_add(self):
+        self.drawer = "+add"
+        self.errors = {}
+        self.add_folder = ""
+        self.e_name.set("")
+        self.open_side()
+
+    def side_w(self):
+        return px(400)
+
+    def open_chat(self):
+        """Open: the full chat gets its own tab until you close it."""
+        self.chat_tab = True
+        if self.side_open:
+            self.close_side()
+        if self.page == "chat":
+            self.draw_page("chat")
+        self.go("chat")
+
+    def close_chat_tab(self):
+        self.chat_tab = False
+        if self.page == "chat":
+            self.go("live")
+        if self.chat_side:
+            self.forget_widget(self.pages["chat"], self.chat_side)
+            self.chat_side = None
+        self.draw_header()
+
+    def open_side(self):
+        dw = self.side_w()
+        self.side.top = 0
+        was = self.side_open
+        self.side_open = True
+        W = self.body.winfo_width()
+        if was:
+            self.side.place_configure(x=W - dw, width=dw)
+            self.side.update_idletasks()
+            self.draw_side()
+            return
+        self.side.place(x=W, y=0, width=dw, relheight=1)
+        self.side.update_idletasks()
+        self.draw_side()
+        tk.Misc.tkraise(self.side)
+        self.anim.run("side", 240, lambda e: self.side.place_configure(x=W - dw * e))
+
+    def close_side(self):
+        if not self.side_open:
+            return
+        W, dw = self.body.winfo_width(), self.side_w()
+        self.side_open = False
+        self.drawer = None
+        self.root.focus_set()
+
+        self.anim.run("side", 200, lambda e: self.side.place_configure(x=W - dw * (1 - e)),
+                      done=self.side.place_forget)
+
+    def draw_side(self):
+        b = self.side
+        b.begin()
+        W = self.side_w()
+        b.create_line(0, 0, 0, 10000, fill=C["line"])
+        b.icon_button(W - px(48), px(16), "x", self.close_side, 32, under=C["panel"])
+        if self.drawer == "+add":
+            h = self.draw_add(b, W)
+        else:
+            g = next((g for g in self.S["games"] if g["key"] == self.drawer), None)
+            if not g:
+                b.end(0)
+                self.close_side()
+                return
+            h = self.draw_game(b, g, W)
+        b.end(h)
+
+    def field_box(self, b, x1, y, x2, widget):
+        rrect(b, x1, y, x2, y + px(40), px(10), fill=C["bg"], outline=C["line2"])
+        b.widget(widget, x1 + px(12), y + px(10), x2 - x1 - px(24), px(20))
+
+    def draw_game(self, b, g, W):
+        x1, x2 = px(24), W - px(24)
+        y = px(24)
+        img = self.small_cover(g["key"])
+        pw, ph = ART_SIZES[1] // 2, ART_SIZES[2] // 2
+        if img:
+            b.create_image(x1, y, image=img, anchor="nw")
+            mask_corners(b, x1, y, x1 + pw, y + ph, px(8), C["panel"])
+        else:
+            rrect(b, x1, y, x1 + pw, y + ph, px(8), fill=C["panel2"], outline=C["panel2"])
+            b.text(x1 + pw / 2, y + ph / 2, initial_of(g["name"]), "h1", fill=C["initial"], anchor="center")
+        tx = x1 + pw + px(16)
+        b.text(tx, y + px(28), g["name"], "h2", width=x2 - tx - px(24))
+        b.text(tx, y + px(28) + F["h2"].metrics("linespace") * min(3, 1 + F["h2"].measure(g["name"]) // max(1, x2 - tx - px(24))) + px(4),
+               plat_line(g), "s", fill=C["dim"], width=x2 - tx)
+        if g["playing"]:
+            b.dot(tx + px(3), y + ph - px(10), C["live"], r=3)
+            b.text(tx + px(12), y + ph - px(10), "Playing", "sb", fill=C["live"], anchor="w")
+        y += ph + px(20)
+        xx = x1
+        if not g["playing"]:
+            xx += b.button(xx, y, "Play", lambda: self.api.play(g["key"]), "primary", icon="play", under=C["panel"]) + px(8)
+        b.button(xx, y, "Hide game", lambda: (self.close_side(), self.api.hide(g["key"])), "ghost", icon="hide_row",
+                 under=C["panel"])
+        y += px(68)
+        b.create_line(x1, y - px(16), x2, y - px(16), fill=C["line"])
+        b.text(x1, y, "Game profile", "b")
+        y += px(24)
+        y = self.wrap(b, x1, y, x2, "Set together with the category when you launch this game. Empty fields are left "
+                                    "as they are on Twitch") + px(16)
+        b.text(x1, y, "Stream title", "sb", fill=C["muted"])
+        n = len(self.e_title.get().strip())
+        self.count_item = b.text(x2, y, f"{n}/140", "monos", fill=C["red"] if n > 140 else C["dim"], anchor="ne")
+        self.field_box(b, x1, y + px(22), x2, self.e_title)
+        y += px(76)
+        b.text(x1, y, "Tags", "sb", fill=C["muted"])
+        self.field_box(b, x1, y + px(22), x2, self.e_tags)
+        y += px(70)
+        y = self.wrap(b, x1, y, x2, "Separate with commas, e.g. English, Chill. Up to 10 tags, letters and numbers only")
+        if self.errors.get("profile"):
+            y = self.wrap(b, x1, y + px(8), x2, self.errors["profile"], C["red"])
+        y += px(16)
+        w = b.button(x1, y, "Save profile", self._save_profile, "primary", under=C["panel"])
+        if g.get("profile"):
+            b.button(x1 + w + px(8), y, "Clear", lambda: self.api.clear_profile(g["key"]), "ghost", under=C["panel"])
+        y += px(68)
+        b.create_line(x1, y - px(16), x2, y - px(16), fill=C["line"])
+        b.text(x1, y, "Install folders", "b")
+        y += px(28)
+        for d in g["dirs"] or ["None"]:
+            y = self.wrap(b, x1, y, x2, d, C["muted"], font="monos") + px(6)
+        return y + px(24)
+
+    def wrap(self, b, x1, y, x2, s, fill=None, font="s"):
+        item = b.text(x1, y, s, font, fill=fill or C["dim"], width=x2 - x1)
+        return b.bbox(item)[3]
+
+    def _count(self):
+        if self.side_open and getattr(self, "count_item", None):
+            n = len(self.e_title.get().strip())
+            try:
+                self.side.itemconfigure(self.count_item, text=f"{n}/140", fill=C["red"] if n > 140 else C["dim"])
+            except tk.TclError:
+                pass
+
+    def _save_profile(self):
+        if not self.drawer or self.drawer == "+add":
+            return
+        r = self.api.save_profile(self.drawer, self.e_title.get(), self.e_tags.get())
+        self.errors = {"profile": r["error"]} if r.get("error") else {}
+        if not r.get("error"):
+            self.root.focus_set()
+        self.draw_side()
+
+    def draw_add(self, b, W):
+        x1, x2 = px(24), W - px(24)
+        y = px(28)
+        b.text(x1, y, "Add a game", "h2")
+        y = self.wrap(b, x1, y + px(28), x2 - px(24), "For games the scan didn't find. Anything launched from inside its "
+                                                    "folder counts as this game") + px(24)
+        b.text(x1, y, "Game folder", "sb", fill=C["muted"])
+        y += px(22)
+        bw = F["b"].measure("Browse") + px(16) + px(8) + px(28)
+        rrect(b, x1, y, x2 - bw - px(8), y + px(40), px(10), fill=C["bg"], outline=C["line2"])
+        path = self.add_folder or "No folder selected"
+        b.text(x1 + px(12), y + px(20), fit_text(path, F["t"], x2 - bw - px(32) - x1), "t",
+               fill=C["text"] if self.add_folder else C["dim"], anchor="w")
+        b.button(x2, y + px(2), "Browse", self._browse, icon="folder", anchor="ne", under=C["panel"])
+        y += px(60)
+        b.text(x1, y, "Game name, as it appears on Twitch", "sb", fill=C["muted"])
+        self.field_box(b, x1, y + px(22), x2, self.e_name)
+        y += px(72)
+        if self.errors.get("add"):
+            y = self.wrap(b, x1, y, x2, self.errors["add"], C["red"]) + px(12)
+        w = b.button(x1, y, "Add game", self._add, "primary", under=C["panel"])
+        b.button(x1 + w + px(8), y, "Cancel", self.close_side, "ghost", under=C["panel"])
+        return y + px(60)
+
+    def _browse(self):
+        d = filedialog.askdirectory(parent=self.root, title="Choose the game's install folder")
+        if d:
+            self.add_folder = os.path.normpath(d)
+            if not self.e_name.get().strip():
+                self.e_name.set(os.path.basename(self.add_folder))
+            self.draw_side()
+
+    def _add(self):
+        r = self.api.add_game(self.e_name.get(), self.add_folder)
+        if r.get("error"):
+            self.errors = {"add": r["error"]}
+            self.draw_side()
+        else:
+            self.close_side()
+
+    # ------------------------------------------------------------ settings
+    def countdown(self):
+        dev = self.S["twitch"]["device"]
+        if not dev:
+            return ""
+        left = int(dev["expires_at"] - time.time())
+        return f"Expires in {left // 60}:{left % 60:02d}" if left > 0 else "Code expired"
+
+    def draw_settings(self, b, W):
+        S = self.S
+        cw = min(px(760), W - px(80))
+        x1 = (W - cw) / 2
+        x2 = x1 + cw
+        y = px(28)
+        b.text(x1, y, "Settings", "h1")
+        y += px(76)
+        b.text(x1, y, "Twitch", "sb", fill=C["dim"])
+        y = self.draw_account(b, x1, y + px(24), x2) + px(32)
+        b.text(x1, y, "Behaviour", "sb", fill=C["dim"])
+        y += px(24)
+        rows = (("back_to_chatting", "Switch to Just Chatting when I close a game",
+                 "Off keeps the last game's category until you start another one"),
+                ("live_only", "Only switch while I'm live",
+                 "Nothing changes on Twitch until you go live. Checked about once a minute"),
+                ("notifications", "Show a notification when a game is detected",
+                 "Silent Windows notification when the window isn't in front"))
+        b.panel(x1, y, x2, y + px(64) * 3)
+        self.toggle_rows(b, x1, y, x2, rows, first_line=False)
+        y += px(64) * 3 + px(12)
+        w = b.button(x1, y, "Send a test notification", self.api.test_notification, "secondary", h=32)
+        hint = self.wrap(b, x1 + w + px(16), y + px(1), x2, "Notifications show when the window isn't in front. Windows "
+                         "holds them while Do not disturb is on, which it can switch on by itself during full-screen games")
+        y = max(y + px(32), hint) + px(32)
+        b.text(x1, y, "Stream tools", "sb", fill=C["dim"])
+        y += px(24)
+        rows = (("chat", "Twitch chat", "Your chat on the Live tab, with badges and 7TV and BetterTTV emotes"),
+                ("activity", "Activity feed", "New followers, subs, gifted subs, raids and cheers on the Live tab"),
+                ("viewers", "Viewer count", "On the Live tab while you're live, checked once a minute"))
+        if S["settings"].get("chat"):
+            rows = rows[:1] + (("chat_anim", "Animated emotes", "Play GIF emotes in chat. Off shows them still and "
+                                                             "uses a little less memory"),) + rows[1:]
+        b.panel(x1, y, x2, y + px(64) * len(rows))
+        self.toggle_rows(b, x1, y, x2, rows, first_line=False)
+        y += px(64) * len(rows) + px(12)
+        note = "Each one is only loaded while it's on, so off costs no memory or CPU"
+        if not S["twitch"]["connected"]:
+            note += ". They need Twitch connected"
+        y = self.wrap(b, x1, y, x2, note) + px(32)
+        b.text(x1, y, "Updates", "sb", fill=C["dim"])
+        y = self.draw_updates(b, x1, y + px(24), x2)
+        return y + px(40)
+
+    def draw_account(self, b, x1, y, x2):
+        S, tw = self.S, self.S["twitch"]
+        top = y
+        item = b.panel(x1, y, x2, y + px(100))
+        lx, ly = x1 + px(24), y + px(24)
+        rrect(b, lx, ly, lx + px(44), ly + px(44), px(10), fill=C["twitch_bg"], outline=C["twitch_bg"])
+        ti = self.icons("twitch_btn") or self.icons("twitch")
+        if ti:
+            b.create_image(lx + px(22), ly + px(22), image=ti)
+        tx, tr = lx + px(64), x2 - px(24)
+        y = ly + px(2)
+        U = C["panel"]
+
+        def bullet(icon, s, yy, col=None):
+            img = self.icons(icon)
+            if img:
+                b.create_image(tx + px(8), yy + px(9), image=img)
+            return self.wrap(b, tx + px(24), yy, tr, s, col or C["dim"]) + px(6)
+
+        if tw["device"]:
+            code = tw["device"]["code"]
+            code = " ".join(code[i:i + 4] for i in range(0, len(code), 4)) if len(code) > 4 else code
+            b.text(tx, y, "Approve on Twitch", "h2")
+            y = self.wrap(b, tx, y + px(26), tr, "Twitch opened in your browser with the code filled in. Check that it "
+                                                "matches, then click Activate and Authorize") + px(16)
+            rrect(b, tx, y, tr, y + px(72), px(12), fill=C["bg"], outline=C["line2"])
+            b.text(tx + px(20), y + px(36), code, "code", anchor="w")
+            b.button(tr - px(16), y + px(18), "Copy", self._copy_code, icon="copy", anchor="ne", under=C["bg"])
+            y += px(88)
+            b.text(tx, y + px(8), "Waiting for your approval", "s", fill=C["muted"], anchor="w")
+            self.cd_item = b.text(tx + F["s"].measure("Waiting for your approval") + px(12), y + px(8), self.countdown(),
+                                  "monos", fill=C["dim"], anchor="w")
+            y += px(32)
+            w = b.button(tx, y, "Open Twitch again", self.api.open_activation, "twitch", icon="external", under=U)
+            b.button(tx + w + px(8), y, "Cancel", self.api.cancel_connect, "ghost", under=U)
+            y += px(36)
+        elif tw["error"]:
+            t, s = ERRORS.get(tw["error"], ERRORS["twitch"])
+            b.text(tx, y, t, "h2")
+            y = self.wrap(b, tx, y + px(26), tr, s) + px(12)
+            y = bullet("shield", "Nothing was saved. Your Twitch account wasn't changed", y) + px(10)
+            w = b.button(tx, y, "Try again", self.api.connect, "twitch", under=U)
+            b.button(tx + w + px(8), y, "Back", self.api.cancel_connect, "ghost", under=U)
+            y += px(36)
+        elif tw["connected"]:
+            b.text(tx, y, f"Connected as {tw['login'] or 'your channel'}", "h2")
+            y = self.wrap(b, tx, y + px(26), tr, "Your category follows the game you're playing while game detection is "
+                                                "on") + px(20)
+            colw = (tr - tx) / 3
+            for i, (k, v) in enumerate((("Current category", S["category"].get("name") or "Checking…"),
+                                        ("Permission", "Broadcast, followers" if tw.get("followers_ok") else "Manage broadcast"),
+                                        ("Last checked", tw["checked"]))):
+                b.text(tx + colw * i, y, k, "xs", fill=C["dim"])
+                b.text(tx + colw * i, y + px(18), fit_text(v, F["b"], colw - px(12)), "b")
+            y += px(56)
+            y = bullet("lock", "Stored encrypted on this PC. Disconnecting also cancels the sign-in on Twitch's side",
+                       y) + px(12)
+            w = b.button(tx, y, "Open my channel", self.api.channel, icon="external", under=U)
+            b.button(tx + w + px(8), y, "Disconnect", self.api.disconnect, "danger", icon="logout", under=U)
+            y += px(36)
+        else:
+            b.text(tx, y, "Connect your Twitch account", "h2")
+            y = self.wrap(b, tx, y + px(26), tr, "You approve it on twitch.tv. This app never sees your password") + px(14)
+            y = bullet("shield", "One permission only: “Manage your broadcast”, for your category, title and tags", y)
+            y = bullet("lock", "Your sign-in is encrypted for your Windows account and never leaves this PC", y)
+            if tw["lost_login"]:
+                y = self.wrap(b, tx, y, tr, "Your previous sign-in expired or came from an older version, connect again",
+                              C["amber"]) + px(6)
+            y += px(10)
+            w = b.button(tx, y, "Connect with Twitch", self._connect, "twitch", icon="twitch_btn", under=U)
+            b.text(tx + w + px(16), y + px(18), "You can disconnect any time", "s", fill=C["dim"], anchor="w")
+            y += px(36)
+        bottom = max(y + px(24), top + px(100))
+        b.delete(item)
+        p = b.panel(x1, top, x2, bottom)
+        b.tag_lower(p)
+        return bottom
+
+    def _connect(self):
+        self.api.connect()
+        self.toast({"text": "Opening Twitch…", "kind": "info", "ms": 1600})
+
+    def _copy_code(self):
+        dev = self.S["twitch"]["device"]
+        if dev:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(dev["code"])
+            self.toast({"text": "Code copied", "kind": "ok", "ms": 1800})
+
+    def draw_updates(self, b, x1, y, x2):
+        S, u, us = self.S, self.S["update"], self.S["update_state"] or {}
+        top = y
+        item = b.panel(x1, y, x2, y + px(80))
+        tx, tr = x1 + px(24), x2 - px(24)
+        U = C["panel"]
+        if u:
+            y += px(24)
+            b.text(tx, y, f"Version {u.get('version')} is ready", "h2")
+            y = self.wrap(b, tx, y + px(26), tr, f"You have {S['version']}. Your games, settings and Twitch sign-in are "
+                                                "kept") + px(12)
+            notes = (u.get("notes") or "No release notes.").strip()
+            lines = notes.splitlines()[:12]
+            y = self.wrap(b, tx, y, tr, "\n".join(lines) + ("\n…" if len(notes.splitlines()) > 12 else ""), C["muted"]) + px(12)
+            if us.get("busy"):
+                p = us.get("progress") or 0
+                rrect(b, tx, y, tr, y + px(6), px(3), fill=C["raised"], outline=C["raised"])
+                if p:
+                    rrect(b, tx, y, tx + (tr - tx) * p / 100, y + px(6), px(3), fill=C["live"], outline=C["live"])
+                b.text(tx, y + px(14), f"Downloading… {p}%", "s", fill=C["dim"])
+                y += px(40)
+            if us.get("done"):
+                y = self.wrap(b, tx, y, tr, "Installing, the app will restart") + px(8)
+            if us.get("error"):
+                y = self.wrap(b, tx, y, tr, us["error"], C["red"]) + px(8)
+            if not u.get("url"):
+                y = self.wrap(b, tx, y, tr, "No installer attached to this release. Use the release page") + px(8)
+            w = b.button(tx, y + px(4), "Try again" if us.get("error") else "Install update", self.api.install_update,
+                         "primary", icon="download", disabled=not u.get("url") or us.get("busy") or us.get("done"), under=U)
+            if u.get("page"):
+                b.button(tx + w + px(8), y + px(4), "Release page", lambda: self.api.open_url(u["page"]), "ghost", under=U)
+            y += px(40) + px(24)
+        else:
+            cy = y + px(40)
+            b.text(tx, cy - px(10), "Twitch Game Changer", "b", anchor="w")
+            b.text(tx + F["b"].measure("Twitch Game Changer") + px(8), cy - px(10), S["version"], "monos", fill=C["dim"],
+                   anchor="w")
+            b.text(tx, cy + px(10), "Updates are checked automatically and the installer's checksum is verified", "s",
+                   fill=C["dim"], anchor="w")
+            w = b.button(tr, cy - px(16), "Send feedback", self.api.feedback, "ghost", h=32, anchor="ne", under=U)
+            b.button(tr - w - px(8), cy - px(16), "Check for updates", self.api.check_updates, h=32, anchor="ne", under=U)
+            y += px(80)
+        b.delete(item)
+        p = b.panel(x1, top, x2, y)
+        b.tag_lower(p)
+        return y
+
+    # ------------------------------------------------------------ chat (built only while it's switched on)
+    NAME_COLORS = ("#ff7a7a", "#7ab8ff", "#7ee08f", "#f2b45c", "#c592ff", "#ff8fd1", "#5fd6d6", "#e6e36b")
+    PREVIEW_LINES, SIDE_LINES = 80, 300
+
+    def chat_status(self):
+        S = self.S
+        login, state = S["twitch"]["login"], S.get("chat_state")
+        if not S["twitch"]["connected"]:
+            return "Connect Twitch in Settings to read your chat", C["amber"]
+        if state == "connected":
+            return f"#{login}", C["dim"]
+        if state == "offline":
+            return "Lost the connection, reconnecting…", C["amber"]
+        return f"Connecting to #{login}…", C["dim"]
+
+    def chat_text(self, master, bg, padx):
+        txt = tk.Text(master, bg=bg, fg=C["text"], font=F["t"], wrap="word", relief="flat", bd=0,
+                      highlightthickness=0, padx=padx, pady=px(8), spacing1=px(3), spacing3=px(3), cursor="arrow",
+                      state="disabled", selectbackground=bg, inactiveselectbackground=bg, insertwidth=0, takefocus=0)
+        txt.tag_configure("event", background=mix(bg, C["raised"], .7), font=F["sb"], spacing1=px(8), spacing3=px(4))
+        txt.names = set()
+        return txt
+
+    def chat_preview(self):
+        if not self.chat_box:
+            self.chat_box = self.chat_text(self.pages["live"], C["panel"], px(20))
+            self.chat_box.bind("<ButtonRelease-1>", lambda e: self.open_chat())
+            self.fill_chat(self.chat_box, self.PREVIEW_LINES)
+        return self.chat_box
+
+    def draw_chat(self, b, W):
+        """The Chat tab: the whole chat, full height."""
+        H = max(b.winfo_height(), px(300))
+        x1, x2 = px(40), W - px(40)
+        b.text(x1, px(28), "Chat", "h1")
+        sub, col = self.chat_status()
+        b.text(x1, px(72), sub, "s", fill=col)
+        b.button(x2, px(34), "Clear", self.clear_chat, "ghost", h=32, anchor="ne")
+        b.create_line(x1, px(95), x2, px(95), fill=C["line"])
+        if not self.chat_side:
+            self.chat_side = self.chat_text(b, C["bg"], px(40))
+            self.fill_chat(self.chat_side, self.SIDE_LINES)
+        b.widget(self.chat_side, 0, px(96), W, H - px(96))
+        return H
+
+    def forget_widget(self, board, w):
+        i = board.wins.pop(w, None)
+        if i:
+            board.delete(i)
+        w.destroy()
+
+    def chat_views(self):
+        return [(t, n) for t, n in ((self.chat_box, self.PREVIEW_LINES), (self.chat_side, self.SIDE_LINES)) if t]
+
+    def fill_chat(self, t, cap):
+        for m in list(self.chat_msgs)[-cap:]:
+            self.insert_chat(t, m, cap)
+        t.see("end")
+
+    def drop_chat(self):
+        """Chat switched off (or restarted): the widgets and every emote and badge image go."""
+        if self.page == "chat":
+            self.go("live")
+        self.chat_tab = False
+        if self.chat_box:
+            self.forget_widget(self.pages["live"], self.chat_box)
+        if self.chat_side:
+            self.forget_widget(self.pages["chat"], self.chat_side)
+        self.chat_box = self.chat_side = None
+        self.chat_msgs.clear()
+        self.emote_imgs, self.animated = {}, []
+
+    def clear_chat(self):
+        self.chat_msgs.clear()
+        for t, _ in self.chat_views():
+            t.configure(state="normal")
+            t.delete("1.0", "end")
+            t.configure(state="disabled")
+
+    MAX_ANIMATED = 40   # about 0.8 MB each; past this, emotes show still
+
+    def emote(self, url):
+        img = self.emote_imgs.get(url)
+        if img is None and url not in self.emote_imgs:
+            chat = self.app.chat
+            data = chat.emotes.data.get(url) if chat and chat.emotes else None
+            try:
+                if isinstance(data, dict):        # animated: frames decoded on the chat thread
+                    fr = data["frames"]
+                    img = tk.PhotoImage(data=fr[0][0])
+                    if self.S["settings"].get("chat_anim", True) and len(self.animated) < self.MAX_ANIMATED:
+                        frames = [img.copy()] + [tk.PhotoImage(data=f) for f, _ in fr[1:]]
+                        delays = [d for _, d in fr]
+                        self.animated.append([img, frames, delays, 0, time.perf_counter() + delays[0] / 1000])
+                        if not self._anim_job:
+                            self._anim_tick()
+                elif data:
+                    img = tk.PhotoImage(data=base64.b64encode(data).decode())
+            except tk.TclError:
+                img = None
+            self.emote_imgs[url] = img
+        return img
+
+    def _anim_tick(self):
+        self._anim_job = None
+        if not self.animated or not (self.chat_box or self.chat_side):
+            return
+        showing = self.visible and ((self.page == "live" and self.chat_box) or (self.page == "chat" and self.chat_side))
+        if showing:
+            now = time.perf_counter()
+            for a in self.animated:
+                shown, frames, delays, i, due = a
+                if now >= due:
+                    i = (i + 1) % len(frames)
+                    shown.tk.call(shown, "copy", frames[i], "-compositingrule", "set")
+                    a[3], a[4] = i, now + delays[i] / 1000
+        self._anim_job = self.root.after(30 if showing else 500, self._anim_tick)
+
+    def name_tag(self, t, m):
+        c = m.get("color") or ""
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", c):
+            c = self.NAME_COLORS[zlib.crc32(m["login"].encode()) % len(self.NAME_COLORS)]
+        r, g, b_ = int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16)
+        if .299 * r + .587 * g + .114 * b_ < 110:      # too dark to read on the dark background
+            c = mix(c, "#ffffff", .45)
+        tag = "c" + c.lower()
+        if tag not in t.names:
+            t.names.add(tag)
+            t.tag_configure(tag, foreground=c, font=F["b"])
+        return tag
+
+    def add_chat(self, m):
+        self.chat_msgs.append(m)
+        for t, cap in self.chat_views():
+            self.insert_chat(t, m, cap)
+
+    def insert_chat(self, t, m, cap):
+        at_end = t.yview()[1] > 0.995
+        t.configure(state="normal")
+        start = t.index("end-1c")
+        if m.get("event"):
+            t.insert("end", "  " + m["event"] + "\n", ("event",))
+        text = "".join(p[1] if p[0] == "t" else p[2] for p in m["parts"]).strip()
+        if text:
+            for url in m.get("badges") or ():
+                img = self.emote(url)
+                if img:
+                    t.image_create("end", image=img, padx=px(1), align="center")
+            if m.get("badges"):
+                t.insert("end", " ")
+            t.insert("end", m["name"], (self.name_tag(t, m),))
+            t.insert("end", "  ")
+            for p in m["parts"]:
+                img = self.emote(p[1]) if p[0] == "e" else None
+                if img:
+                    t.image_create("end", image=img, padx=px(1), align="center")
+                else:
+                    t.insert("end", p[1] if p[0] == "t" else p[2])
+            t.insert("end", "\n")
+        for tag in ("m" + (m.get("id") or ""), "u" + (m.get("login") or "")):
+            t.tag_add(tag, start, "end-1c")
+        lines = int(t.index("end-1c").split(".")[0])
+        if lines > cap + 40:                    # keep the newest lines only: chat never grows without limit
+            t.delete("1.0", f"{lines - cap}.0")
+        t.configure(state="disabled")
+        if at_end:
+            t.see("end")
+
+    def chat_remove(self, tag):
+        """A moderator deleted a message or cleared a user (tag None: the whole chat)."""
+        if tag is None:
+            return self.clear_chat()
+        key, val = ("id", tag[1:]) if tag[0] == "m" else ("login", tag[1:])
+        keep = [m for m in self.chat_msgs if m.get(key) != val]
+        self.chat_msgs.clear()
+        self.chat_msgs.extend(keep)
+        for t, _ in self.chat_views():
+            r = t.tag_ranges(tag)
+            t.configure(state="normal")
+            for i in range(len(r) - 2, -1, -2):
+                t.delete(r[i], r[i + 1])
+            t.configure(state="disabled")
+
+    # ------------------------------------------------------------ toasts
+    def toast(self, d):
+        tc = self.toastc
+        tc.begin()
+        kind = d.get("kind") or "info"
+        col = {"ok": C["live"], "game": C["live"], "warn": C["amber"], "error": C["red"]}.get(kind, C["muted"])
+        text = d["text"]
+        tw = F["t"].measure(text)
+        aw = (F["sb"].measure(d["action"]) + px(24) + px(8)) if d.get("action") else 0
+        w, h = px(16) + px(16) + tw + aw + px(20), px(44)
+        tc.configure(width=w, height=h)
+        rrect(tc, 0, 0, w - 1, h - 1, px(12), fill=C["raised"], outline=C["line2"])
+        tc.dot(px(20), h / 2, col, r=3)
+        tc.text(px(32), h / 2, text, "t", anchor="w")
+        if d.get("action"):
+            tid = d["id"]
+            tc.button(w - px(8), px(6), d["action"], lambda: (self.api.toast_action(tid), self._hide_toast()), "ghost",
+                      h=32, anchor="ne", under=C["raised"])
+        tc.end(0)
+        W, H = self.root.winfo_width(), self.root.winfo_height()
+        x = (W - w) / 2
+        tc.place(x=x, y=H, width=w, height=h)
+        tk.Misc.tkraise(tc)
+        self.anim.run("toast", 240, lambda e: tc.place_configure(y=H - (h + px(24)) * e))
+        if self.toast_job:
+            self.root.after_cancel(self.toast_job)
+        self.toast_job = self.root.after(d.get("ms") or 3800, self._hide_toast)
+
+    def _hide_toast(self):
+        self.toast_job = None
+        tc = self.toastc
+        if not tc.winfo_ismapped():
+            return
+        y0, H = tc.winfo_y(), self.root.winfo_height()
+        self.anim.run("toast", 200, lambda e: tc.place_configure(y=y0 + (H - y0) * e), done=tc.place_forget)
+
+
+def enable_dpi_awareness():
+    if IS_WIN:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
 
 
 def main():
+    global S, ART_SIZES
     sock = single_instance()
     if sock is None:
         return  # already running - we asked it to show itself
     enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
-    global S, ICON
-    try:
-        S = max(1.0, root.winfo_fpixels("1i") / 96.0)
-    except Exception:
-        S = 1.0
-    ICON = Icons()
+    S = max(1.0, root.winfo_fpixels("1i") / 96)
+    ART_SIZES = (px(40), px(168), px(224))
     setup_fonts(root)
-    app = App(root, sock or None)
-    if STARTUP_MODE and app.tray_ok:
-        app.visible = False
-    else:
+    root.title(APP_NAME)
+    ico = resource_path("icon.ico")
+    if ico:
+        try:
+            root.iconbitmap(ico)
+        except tk.TclError:
+            pass
+    root.geometry(f"{px(1160)}x{px(760)}")
+    root.minsize(px(960), px(640))
+    app = App(sock or None)
+    view = View(app, root)
+    app.ui.view = view
+    ICONS.clear()   # the View kept the one scale it uses
+    stop = threading.Event()
+    threading.Thread(target=app.root.run_forever, args=(stop,), daemon=True).start()
+    app.refresh()
+    if not (STARTUP_MODE and app.tray_ok):
         root.deiconify()
-    root.mainloop()
+        root.update_idletasks()
+        dark_title_bar(view.hwnd())
+    else:
+        view._set_visible(False)
+    try:
+        root.mainloop()
+    finally:
+        stop.set()
+        app.closing = True
+        app.monitor.stop()
+        if app.tray_ok:
+            app.tray.stop()
 
 
 if __name__ == "__main__":

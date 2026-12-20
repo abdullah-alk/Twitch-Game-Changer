@@ -30,6 +30,7 @@ def EnumKey(k, i):
 fw.OpenKey, fw.QueryValueEx, fw.EnumKey = OpenKey, QueryValueEx, EnumKey
 def reg(_k, **vals): REG.setdefault(_k.lower(), {}).update(vals)
 
+os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 import TwitchGameChanger as M
 M.winreg = fw
 M.IS_WIN = True  # only for Scanner.scan's guard
