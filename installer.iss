@@ -59,7 +59,8 @@ OutputBaseFilename=TwitchGameChangerInstaller
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
-Compression=lzma2/ultra64
+; Not ultra64: that build is flagged by Microsoft Defender's machine-learning check (Bearfoos.A!ml)
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 WizardSizePercent=110
