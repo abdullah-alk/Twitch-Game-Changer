@@ -15,10 +15,11 @@
   #define MyAppVersion ""
   #define VerFile
   #define VerLine
+  ; #expr assigns the outer variables: in Inno Setup 7 a #define inside a #sub stays local to it
   #sub ReadVersionLine
-    #define VerLine = FileRead(VerFile)
+    #expr VerLine = FileRead(VerFile)
     #if Pos('APP_VERSION = "', VerLine) == 1
-      #define MyAppVersion = Copy(VerLine, 16, Pos('"', Copy(VerLine, 16)) - 1)
+      #expr MyAppVersion = Copy(VerLine, 16, Pos('"', Copy(VerLine, 16)) - 1)
     #endif
   #endsub
   #for {VerFile = FileOpen(AddBackslash(SourcePath) + "TwitchGameChanger.py"); \

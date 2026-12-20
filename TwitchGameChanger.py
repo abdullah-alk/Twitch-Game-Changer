@@ -20,6 +20,7 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -319,6 +320,8 @@ def load_games():
             g = Game.from_dict(d)
         except Exception:
             continue
+        if name_key(g.name) in LAUNCHER_ONLY:
+            g.dirs, g.exes = [], []
         g.name = current_name(g.name)  # a renamed game keeps its folders, just gets today's name
         k = name_key(g.name)
         if k in games:
@@ -419,7 +422,19 @@ KNOWN_EXES = {
 # games and profiles under the old name are moved over when they load.
 GAME_RENAMES = {
     "overwatch2": "Overwatch",  # Blizzard dropped the "2" in February 2026
+    # Java and Bedrock are one game (and one Twitch category): both editions show up as "Minecraft"
+    "minecraftlauncher": "Minecraft",
+    "minecraftjavaedition": "Minecraft",
+    "minecraftbedrockedition": "Minecraft",
+    "minecraftjavabedrockedition": "Minecraft",
+    "minecraftjavabedrockeditionforpc": "Minecraft",
+    "minecraftforwindows": "Minecraft",
+    "minecraftwindows10edition": "Minecraft",
+    "minecraftforwindows10": "Minecraft",
 }
+# Launchers that a scan lists as a game: they still put the game in your library, but their own
+# folders never count as playing it (Minecraft itself is found by its game window and exe).
+LAUNCHER_ONLY = {"minecraftlauncher"}
 # Older names a game may still be listed under on Twitch or Steam (name_key -> names). These are
 # tried after the real name; they're the same game, not a sequel, so the sequel rule doesn't apply.
 ALSO_KNOWN_AS = {
@@ -455,11 +470,33 @@ _EDITION_SUFFIX = re.compile(
     r"anniversary|collectors|legendary|launch|game of the year|goty|steam|windows|pc|java|bedrock) edition|"
     r"goty|game of the year|directors cut)$")
 FALLBACK_TTL = 3 * 24 * 3600  # look "Games + Demos" games up again after 3 days
+MATCH_VERSION = 2             # bump when matching gets smarter: "Games + Demos" answers are asked again
+
+
+_ROMAN = {"ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "xi": "11", "xii": "12",
+          "xiii": "13", "xiv": "14", "xv": "15", "xvi": "16"}   # not "i", "v" or "x": those are often words or letters
 
 
 def _words(name):
-    s = re.sub(r"['\u2019`]", "", clean_name(name).lower())
-    return re.sub(r"[^a-z0-9]+", " ", s).split()
+    """Comparable words: accents dropped, "&" is "and", Roman numerals are numbers
+    ("Slay the Spire 2" and "Slay the Spire II" give the same words)."""
+    s = unicodedata.normalize("NFKD", clean_name(name)).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"['\u2019`]", "", s.replace("&", " and "))
+    return [_ROMAN.get(w, w) for w in re.sub(r"[^a-z0-9]+", " ", s).split()]
+
+
+def numeral_variant(name):
+    """The same name with its numbers written the other way ("Spire 2" <-> "Spire II"), or None."""
+    arabic = {v: k.upper() for k, v in _ROMAN.items()}
+    out, changed = [], False
+    for tok in re.split(r"(\s+)", name):
+        low = tok.lower()
+        if low in _ROMAN:
+            tok, changed = _ROMAN[low], True
+        elif tok in arabic:
+            tok, changed = arabic[tok], True
+        out.append(tok)
+    return "".join(out) if changed else None
 
 
 def category_matches(query, candidate):
@@ -468,7 +505,7 @@ def category_matches(query, candidate):
     a, b = _words(query), _words(candidate)
     if not a or not b:
         return False
-    if name_key(query) == name_key(candidate):
+    if a == b or name_key(query) == name_key(candidate):
         return True
     short, long_ = (a, b) if len(a) <= len(b) else (b, a)
     if long_[:len(short)] != short:
@@ -857,11 +894,15 @@ def merge_games(raw, excluded):
     games = {}
     for name, platform, d, exe in raw:
         name = clean_name(name)
+        launcher_only = name_key(name) in LAUNCHER_ONLY
+        name = current_name(name)
         if not name or name_key(name) in excluded:
             continue
         if d and not is_specific_dir(d):
             d = None
-        if not d and not exe:
+        if launcher_only:
+            d = exe = None
+        elif not d and not exe:
             continue
         g = games.setdefault(name_key(name), Game(name))
         g.add(platform, d, exe)
@@ -1379,7 +1420,8 @@ class Twitch:
             if not e:
                 return None
             if e.get("fallback"):
-                good = not e.get("legacy") and time.time() - float(e.get("at") or 0) < FALLBACK_TTL
+                good = (not e.get("legacy") and e.get("mv") == MATCH_VERSION
+                        and time.time() - float(e.get("at") or 0) < FALLBACK_TTL)
             else:
                 good = not e.get("legacy") or same_game(self._query(game), e["name"])
                 if good and e.get("legacy"):
@@ -1396,8 +1438,8 @@ class Twitch:
         """Ask Twitch. Returns (id, name, art, fallback) or None if Twitch couldn't be reached."""
         names = []
         for n in known_names(query):  # today's name first, then older names Twitch may still use
-            for q in (n, strip_edition(n)):
-                if name_key(q) not in {name_key(x) for x in names}:
+            for q in (n, strip_edition(n), numeral_variant(n), numeral_variant(strip_edition(n))):
+                if q and name_key(q) not in {name_key(x) for x in names}:
                     names.append(q)
         for q in names:
             st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"name": q})
@@ -1416,6 +1458,19 @@ class Twitch:
                     or next((i for i in items if same_game(query, i["name"])), None))
             if best:
                 return best["id"], best["name"], best.get("box_art_url") or "", False
+        # Last try: the name before a subtitle, when Twitch lists it under exactly that name
+        # ("Vampire Crawlers: The Turbo Wildcard from Vampire Survivors" -> "Vampire Crawlers").
+        # Two words at least, so a bare series name like "Halo" is never picked for a spin-off.
+        head = re.split(r"\s*(?::|\s[-\u2013\u2014]\s)\s*", clean_name(query), maxsplit=1)[0]
+        if head != clean_name(query) and len(_words(head)) >= 2:
+            for q in filter(None, (head, numeral_variant(head))):
+                st, d = self._api("GET", "https://api.twitch.tv/helix/games", params={"name": q})
+                if st == 200:
+                    for g in (d or {}).get("data") or []:
+                        if category_matches(head, g.get("name", "")):
+                            return g["id"], g["name"], g.get("box_art_url") or "", False
+                elif st != 400:
+                    return None
         return GAMES_DEMOS[0], GAMES_DEMOS[1], "", True
 
     def find_category(self, game):
@@ -1428,7 +1483,7 @@ class Twitch:
         cid, cname, art, fallback = found
         with self.lock:
             self.categories[name_key(game)] = {"id": cid, "name": cname, "art": art, "at": time.time(),
-                                               "fallback": fallback}
+                                               "fallback": fallback, "mv": MATCH_VERSION}
             self._save_categories()
         return cid, cname
 
@@ -1986,8 +2041,24 @@ def cover_sources(game):
     return out
 
 
+def steam_asset_covers(appid):
+    """Newer Steam games keep their cover under a hashed path that only the store API knows."""
+    q = {"ids": [{"appid": int(appid)}], "context": {"language": "english", "country_code": "US"},
+         "data_request": {"include_assets": True}}
+    st, d = http("GET", "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/",
+                 params={"input_json": json.dumps(q)}, timeout=8)
+    items = ((d or {}).get("response") or {}).get("store_items") or [] if st == 200 and isinstance(d, dict) else []
+    a = (items[0].get("assets") or {}) if items else {}
+    fmt = str(a.get("asset_url_format") or "")
+    if not fmt.startswith(f"steam/apps/{appid}/"):
+        return []
+    return [("url", "https://shared.akamai.steamstatic.com/store_item_assets/" + fmt.replace("${FILENAME}", a[k]))
+            for k in ("library_capsule_2x", "library_capsule")
+            if re.fullmatch(r"[0-9a-f]{40}/[\w.-]+", str(a.get(k) or ""))]
+
+
 def steam_cdn_covers(appid):
-    return [("url", f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900_2x.jpg"),
+    return [("steam_assets", appid), ("url", f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900_2x.jpg"),
             ("url", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg"),
             ("url", f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900.jpg")]
 
@@ -2193,6 +2264,7 @@ class ArtStore:
     """Finds, converts and caches game icons and covers in a background thread.
     The UI only ever loads small ready-made PNGs from disk."""
     RETRY_AFTER = 7 * 24 * 3600
+    MISSES = 2    # bump when there are new places to find art: games without any are tried once more
     VERSION = 3   # bump when art gets better or changes size: older cached images and misses are made again
 
     def __init__(self, twitch, post, icon_px, cover_w, cover_h):
@@ -2226,7 +2298,8 @@ class ArtStore:
         with self.lock:
             entry = self.index.get(f"{kind}:{key}")
         if entry:
-            fresh = time.time() - entry.get("t", 0) < self.RETRY_AFTER and entry.get("v") == self.VERSION
+            fresh = (time.time() - entry.get("t", 0) < self.RETRY_AFTER and entry.get("v") == self.VERSION
+                     and (entry.get("ok") or entry.get("m") == self.MISSES))
             twitch_new = kind == "cover" and self.twitch.connected and not entry.get("tw")
             remake = entry.get("ok") and ik not in self.remade   # made before, at another size
             if remake:
@@ -2291,7 +2364,8 @@ class ArtStore:
             except Exception:
                 ok = False
             with self.lock:
-                self.index[f"{kind}:{key}"] = {"ok": ok, "t": time.time(), "tw": self.twitch.connected, "v": self.VERSION}
+                self.index[f"{kind}:{key}"] = {"ok": ok, "t": time.time(), "tw": self.twitch.connected, "v": self.VERSION,
+                                               "m": self.MISSES}
                 write_json(ART_DIR / "index.json", self.index)
             self.post("art", (kind, key))
 
@@ -2309,6 +2383,9 @@ class ArtStore:
             if kind == "file":
                 if os.path.isfile(src) and imaging.fit_png(src, dst, self.cover_w, self.cover_h):
                     return True
+                continue
+            if kind == "steam_assets":
+                sources = steam_asset_covers(src) + sources
                 continue
             if kind == "steam_search":
                 appid = steam_store_appid(game.name)
@@ -3317,7 +3394,8 @@ class App:
         self.closing = False
         self.settings = dict(DEFAULT_SETTINGS)
         self.settings.update(read_json(SETTINGS_FILE, {}) or {})
-        self.excluded = {current_name(n) for n in (read_json(EXCLUDED_FILE, {}) or {}).get("excluded", [])}
+        self.excluded = {current_name(n) for n in (read_json(EXCLUDED_FILE, {}) or {}).get("excluded", [])
+                         if name_key(n) not in LAUNCHER_ONLY}   # hiding the launcher never hides the game
         loaded = load_games()
         self.first_run = loaded is None
         self.games = [g for g in (loaded or []) if name_key(g.name) not in self.excluded_keys()]
@@ -4165,6 +4243,17 @@ class Board(tk.Canvas):
         self.used = set()
         self.scroll, self.top, self.total = scroll, 0.0, 0
         self.thumb = None
+        self.drag = self.auto = None      # dragging the scrollbar / middle-click autoscroll
+        self.bar_hot = self.swallow = False
+        if scroll:
+            self.bind("<ButtonPress-1>", self._press, add="+")
+            self.bind("<B1-Motion>", self._bar_drag, add="+")
+            self.bind("<ButtonRelease-1>", self._release, add="+")
+            self.bind("<Motion>", self._bar_hover, add="+")
+            self.bind("<Leave>", lambda e: self._set_bar_hot(False), add="+")
+            self.bind("<ButtonPress-2>", self._auto_press, add="+")
+            self.bind("<ButtonRelease-2>", self._auto_release, add="+")
+            self.bind("<ButtonPress-3>", lambda e: self._auto_stop(), add="+")
 
     # -- drawing cycle
     def begin(self):
@@ -4205,22 +4294,24 @@ class Board(tk.Canvas):
         self.bound.add(tag)
 
         def on_enter(_):
-            self.config(cursor="hand2")
+            if not self.auto and not self.drag:
+                self.config(cursor="hand2")
             if item:
                 self.itemconfigure(item, fill=hover)
             if enter:
                 enter()
 
         def on_leave(_):
-            self.config(cursor="")
+            if not self.auto and not self.drag:
+                self.config(cursor="")
             if item:
                 self.itemconfigure(item, fill=normal)
             if leave:
                 leave()
         self.tag_bind(tag, "<Enter>", on_enter)
         self.tag_bind(tag, "<Leave>", on_leave)
-        if cmd:
-            self.tag_bind(tag, "<ButtonRelease-1>", lambda e: cmd())
+        if cmd:   # not when the press was on the scrollbar or ended an autoscroll
+            self.tag_bind(tag, "<ButtonRelease-1>", lambda e: None if self.swallow else cmd())
 
     # -- components
     def text(self, x, y, s, font="t", fill=None, anchor="nw", **kw):
@@ -4324,9 +4415,93 @@ class Board(tk.Canvas):
         if self.total > vh + 1:
             th = max(px(40), vh * vh / self.total)
             ty = self.top + (vh - th) * self.top / (self.total - vh)
-            x = self.winfo_width() - px(6)
-            self.thumb = self.create_line(x, ty + px(4), x, ty + th - px(4), fill=C["line2"], width=px(4),
-                                          capstyle="round")
+            hot = self.bar_hot or self.drag
+            x = self.winfo_width() - px(7 if hot else 6)
+            self.thumb = self.create_line(x, ty + px(4), x, ty + th - px(4), fill=C["dim"] if hot else C["line2"],
+                                          width=px(8 if hot else 4), capstyle="round")
+
+    # -- scrollbar: drag the thumb, or click the track to jump there
+    def _bar_geom(self):
+        vh = self.winfo_height()
+        if self.total <= vh + 1:
+            return None
+        th = max(px(40), vh * vh / self.total)
+        return vh, th, (vh - th) * self.top / (self.total - vh)
+
+    def _on_bar(self, x):
+        return self._bar_geom() is not None and x >= self.winfo_width() - px(16)
+
+    def _set_bar_hot(self, hot):
+        if hot != self.bar_hot:
+            self.bar_hot = hot
+            self.scroll_to(self.top)
+
+    def _bar_hover(self, e):
+        self._set_bar_hot(self._on_bar(e.x))
+        if self.bar_hot and not self.auto:
+            self.config(cursor="arrow")
+
+    def _press(self, e):
+        self.swallow = False
+        if self.auto:                      # any click ends autoscroll, and does nothing else
+            self._auto_stop()
+            self.swallow = True
+            return
+        if not self._on_bar(e.x):
+            return
+        self.swallow = True
+        vh, th, ty = self._bar_geom()
+        if not ty <= e.y <= ty + th:       # on the track: jump so the thumb centres there
+            self.scroll_to((e.y - th / 2) / (vh - th) * (self.total - vh))
+        self.drag = (e.y, self.top)
+        self.scroll_to(self.top)
+
+    def _bar_drag(self, e):
+        if self.drag:
+            vh, th, _ = self._bar_geom() or (1, 0, 0)
+            y0, top0 = self.drag
+            self.scroll_to(top0 + (e.y - y0) * (self.total - vh) / max(1, vh - th))
+
+    def _release(self, e):
+        if self.drag:
+            self.drag = None
+            self.scroll_to(self.top)
+        if self.swallow:                   # item clicks fire before this: clear after them
+            self.after_idle(lambda: setattr(self, "swallow", False))
+
+    # -- middle click: move the mouse up or down to scroll, like a browser. Click again
+    #    (or hold the wheel down while moving, then let go) to stop.
+    def _auto_press(self, e):
+        if self.auto:
+            return self._auto_stop()
+        if self._bar_geom() is None:
+            return
+        self.auto = {"y": e.y_root, "moved": False, "job": None}
+        self.config(cursor="sb_v_double_arrow")
+        self._auto_tick()
+
+    def _auto_release(self, e):
+        if self.auto and self.auto["moved"]:
+            self._auto_stop()
+
+    def _auto_tick(self):
+        if not self.auto:
+            return
+        if not self.winfo_viewable():
+            return self._auto_stop()
+        d = self.winfo_pointery() - self.auto["y"]
+        dead = px(12)
+        if abs(d) > dead:
+            self.auto["moved"] = True
+            self.scroll_to(self.top + (abs(d) - dead) * (0.2 if d > 0 else -0.2))
+        self.auto["job"] = self.after(16, self._auto_tick)
+
+    def _auto_stop(self):
+        if self.auto:
+            if self.auto["job"]:
+                self.after_cancel(self.auto["job"])
+            self.auto = None
+            self.config(cursor="")
 
 
 class Field(tk.Entry):
@@ -4607,6 +4782,8 @@ class View:
 
     def _empty_click(self, e):
         b = e.widget
+        if getattr(b, "swallow", False) or getattr(b, "drag", None):
+            return
         cur = b.find_withtag("current")
         if cur and any(t.startswith("h") for t in b.gettags(cur[0])):
             return
@@ -4788,7 +4965,9 @@ class View:
         sub, col = self.chat_status()
         b.text(x1 + px(20) + F["b"].measure("Chat") + px(12), y1 + px(28), sub, "s", fill=col, anchor="w", tags=(t,))
         b.hot(t, self.open_chat)
-        b.button(x2 - px(12), y1 + px(12), "Open", self.open_chat, "ghost", h=32, anchor="ne", under=C["panel"])
+        w = b.button(x2 - px(12), y1 + px(12), "Open", self.open_chat, "ghost", h=32, anchor="ne", under=C["panel"])
+        b.button(x2 - px(12) - w - px(4), y1 + px(12), "Clear", self.clear_chat, "ghost", h=32, anchor="ne",
+                 under=C["panel"])
         b.create_line(x1 + 1, y1 + px(56), x2 - 1, y1 + px(56), fill=C["line"])
         b.widget(self.chat_preview(), x1 + px(1), y1 + px(57), x2 - x1 - px(2), y2 - y1 - px(64))
 
