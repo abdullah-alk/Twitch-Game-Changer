@@ -155,7 +155,7 @@ def http(method, url, params=None, data=None, json_body=None, headers=None, time
         return 0, None  # never talk plain http
     if headers and "Authorization" in headers and parts.hostname not in TOKEN_HOSTS:
         return 0, None  # a sign-in token is only ever sent to Twitch or Kick
-    hdrs = {"User-Agent": f"TwitchGameChanger/{APP_VERSION}", "Accept": "application/json"}
+    hdrs = {"User-Agent": f"{APP_NAME}/{APP_VERSION}", "Accept": "application/json"}
     hdrs.update(headers or {})
     body = None
     if json_body is not None:
@@ -2499,7 +2499,7 @@ def download(url, dst, limit=8 * 1024 * 1024):
     if urllib.parse.urlsplit(url).scheme != "https":
         return False
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"TwitchGameChanger/{APP_VERSION}"})
+        req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
         with urllib.request.urlopen(req, timeout=15) as r:
             if r.status != 200:
                 return False
@@ -2711,7 +2711,7 @@ def _open_url(url, timeout):
     if urllib.parse.urlsplit(url or "").scheme != "https":
         raise UpdateError("The download tried to leave HTTPS, so it was stopped.")
     opener = urllib.request.build_opener(_HttpsOnlyRedirect)
-    return opener.open(urllib.request.Request(url, headers={"User-Agent": f"TwitchGameChanger/{APP_VERSION}"}),
+    return opener.open(urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}),
                        timeout=timeout)
 
 
@@ -2895,7 +2895,7 @@ class Tray:
         wc = WNDCLASSW()
         wc.lpfnWndProc = self._proc
         wc.hInstance = hinst
-        wc.lpszClassName = "TwitchGameChangerTray"
+        wc.lpszClassName = "GameCueTray"
         u32.RegisterClassW(ctypes.byref(wc))
         self.hwnd = u32.CreateWindowExW(0, wc.lpszClassName, APP_NAME, 0, 0, 0, 0, 0, None, None, hinst, None)
         if not self.hwnd:

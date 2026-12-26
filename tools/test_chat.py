@@ -2,7 +2,7 @@
 import os, sys, tempfile
 os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import TwitchGameChanger as M
+import GameCue as M
 
 tags, nick, cmd, params, text = M.parse_irc(
     r"@badge-info=;color=#1E90FF;display-name=Some\sOne;emotes=25:0-4;id=abc :someone!someone@x.tmi.twitch.tv PRIVMSG #chan :Kappa hello catJAM")

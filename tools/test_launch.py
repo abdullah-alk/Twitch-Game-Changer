@@ -4,7 +4,7 @@ import os, sys, json, tempfile
 from unittest import mock
 os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import TwitchGameChanger as M
+import GameCue as M
 
 T = tempfile.mkdtemp()
 

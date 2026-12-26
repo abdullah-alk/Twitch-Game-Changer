@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Build:  pyinstaller TwitchGameChanger.spec
-# Output: dist\TwitchGameChanger\TwitchGameChanger.exe  (+ its _internal folder)
+# Build:  pyinstaller GameCue.spec
+# Output: dist\GameCue\GameCue.exe  (+ its _internal folder)
 #
 # Folder build ("onedir") instead of one big exe: starts faster (nothing is unpacked
 # to %TEMP% on every launch) and antivirus tools flag it far less often.
@@ -8,11 +8,11 @@
 import re
 
 # Version comes from the app itself - one place to change it.
-with open('TwitchGameChanger.py', encoding='utf-8') as f:
+with open('GameCue.py', encoding='utf-8') as f:
     src = f.read()
 APP_VERSION = re.search(r'^APP_VERSION = "([^"]+)"', src, re.M).group(1)
 if not (re.search(r'^KICK_CLIENT_ID = "\w', src, re.M) and re.search(r'^KICK_RELAY = "https://', src, re.M)):
-    raise SystemExit('Set KICK_CLIENT_ID and KICK_RELAY in TwitchGameChanger.py first (see relay/worker.mjs)')
+    raise SystemExit('Set KICK_CLIENT_ID and KICK_RELAY in GameCue.py first (see relay/worker.mjs)')
 v = tuple(int(x) for x in (APP_VERSION.split('.') + ['0', '0', '0'])[:4])
 
 import sys
@@ -28,16 +28,16 @@ if sys.platform == 'win32':
                 StringStruct('CompanyName', 'M84T1'),
                 StringStruct('FileDescription', 'GameCue'),
                 StringStruct('FileVersion', APP_VERSION),
-                StringStruct('InternalName', 'TwitchGameChanger'),
+                StringStruct('InternalName', 'GameCue'),
                 StringStruct('LegalCopyright', 'MIT License'),
-                StringStruct('OriginalFilename', 'TwitchGameChanger.exe'),
+                StringStruct('OriginalFilename', 'GameCue.exe'),
                 StringStruct('ProductName', 'GameCue'),
                 StringStruct('ProductVersion', APP_VERSION)])]),
             VarFileInfo([VarStruct('Translation', [1033, 1200])]),
         ])
 
 a = Analysis(
-    ['TwitchGameChanger.py'],
+    ['GameCue.py'],
     pathex=[],
     binaries=[],
     datas=[('Gamecue.ico', '.')],
@@ -61,7 +61,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='TwitchGameChanger',
+    name='GameCue',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -82,5 +82,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name='TwitchGameChanger',
+    name='GameCue',
 )

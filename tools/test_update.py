@@ -3,7 +3,7 @@ A fake GitHub API and fake downloads - no real network calls."""
 import os, sys, tempfile
 os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import TwitchGameChanger as M
+import GameCue as M
 
 RELEASE = {}
 M.http = lambda method, url, **kw: (200, RELEASE) if url == M.GITHUB_API_URL else (404, None)

@@ -1,7 +1,7 @@
 import os, sys, threading, tempfile
 os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import TwitchGameChanger as M
+import GameCue as M
 calls = []
 GAMES, SEARCH = {}, {}   # extra fake helix/games and search results, by name/query
 state = {"token_valid": True, "refresh_ok": True, "client_id": M.Twitch.CLIENT_ID, "scopes": ["channel:manage:broadcast"], "device_reply": None}
@@ -145,7 +145,7 @@ assert saved["portal2"]["fallback"] and saved["valorant"]["name"] == "VALORANT" 
 print("CATEGORY MATCHING TESTS PASSED")
 
 # http guard: tokens never go to other hosts, never over plain http
-import TwitchGameChanger as real
+import GameCue as real
 print("ALL TWITCH TESTS PASSED")
 import importlib
 R = importlib.reload(M)  # real http()

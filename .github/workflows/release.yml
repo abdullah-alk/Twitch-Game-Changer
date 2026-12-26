@@ -1,7 +1,7 @@
-# Builds TwitchGameChanger.exe + the installer on GitHub's free Windows machines and
+# Builds GameCue.exe + the installer on GitHub's free Windows machines and
 # attaches them to a GitHub Release.
 #
-# How to release:  set APP_VERSION in TwitchGameChanger.py (e.g. "1.0"), commit,
+# How to release:  set APP_VERSION in GameCue.py (e.g. "1.0"), commit,
 # then push a matching tag:   git tag v1.0 && git push origin v1.0
 
 name: Build and release
@@ -30,7 +30,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
-          $v = (Select-String -Path TwitchGameChanger.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $v = (Select-String -Path GameCue.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne "${{ github.ref_name }}") { Write-Error "Tag ${{ github.ref_name }} but APP_VERSION is $v"; exit 1 }
           "APP_VERSION=$v" >> $env:GITHUB_ENV
 
@@ -38,19 +38,19 @@ jobs:
         if: "!startsWith(github.ref, 'refs/tags/')"
         shell: pwsh
         run: |
-          $v = (Select-String -Path TwitchGameChanger.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          $v = (Select-String -Path GameCue.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
           "APP_VERSION=$v" >> $env:GITHUB_ENV
 
       - name: Build the app (PyInstaller, folder build)
         run: |
           python -m pip install --upgrade pip pyinstaller
-          pyinstaller --noconfirm TwitchGameChanger.spec
+          pyinstaller --noconfirm GameCue.spec
 
       - name: Smoke test - the exe exists and has its files
         shell: pwsh
         run: |
-          if (-not (Test-Path dist/TwitchGameChanger/TwitchGameChanger.exe)) { Write-Error "exe missing"; exit 1 }
-          Get-ChildItem dist/TwitchGameChanger | Select-Object Name, Length
+          if (-not (Test-Path dist/GameCue/GameCue.exe)) { Write-Error "exe missing"; exit 1 }
+          Get-ChildItem dist/GameCue | Select-Object Name, Length
 
       - name: Build the installer (Inno Setup)
         shell: pwsh

@@ -3,7 +3,7 @@ A fake Kick API; the only real connection is the sign-in callback to this PC. Ch
 import os, sys, tempfile, threading, time, json, base64, hashlib, urllib.error, urllib.parse, urllib.request
 os.environ["APPDATA"] = os.environ["HOME"] = tempfile.mkdtemp()  # APP_DIR is under APPDATA on Windows
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import TwitchGameChanger as M
+import GameCue as M
 M.KICK_RELAY = "https://relay.example"
 M.Kick.CLIENT_ID, M.Kick.TOKEN_URL = "cid", M.KICK_RELAY + "/token"
 
