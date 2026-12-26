@@ -1,14 +1,14 @@
 # Builds TwitchGameChanger.exe + the installer on GitHub's free Windows machines and
 # attaches them to a GitHub Release.
 #
-# How to release:  set APP_VERSION in TwitchGameChanger.py (e.g. "2.0.1"), commit,
-# then push a matching tag:   git tag v2.0.1 && git push origin v2.0.1
+# How to release:  set APP_VERSION in TwitchGameChanger.py (e.g. "1.0"), commit,
+# then push a matching tag:   git tag v1.0 && git push origin v1.0
 
 name: Build and release
 
 on:
   push:
-    tags: ['v*.*.*']
+    tags: ['v*.*']
   workflow_dispatch:
 
 permissions:
@@ -64,19 +64,19 @@ jobs:
       - name: Checksums
         shell: pwsh
         run: |
-          $h = Get-FileHash -Algorithm SHA256 Output/TwitchGameChangerInstaller.exe
-          "$($h.Hash)  TwitchGameChangerInstaller.exe" | Out-File -Encoding ASCII Output/SHA256SUMS.txt
+          $h = Get-FileHash -Algorithm SHA256 Output/GameCueInstaller.exe
+          "$($h.Hash)  GameCueInstaller.exe" | Out-File -Encoding ASCII Output/SHA256SUMS.txt
           Get-Content Output/SHA256SUMS.txt
 
       - uses: actions/attest-build-provenance@v1
         with:
-          subject-path: Output/TwitchGameChangerInstaller.exe
+          subject-path: Output/GameCueInstaller.exe
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TwitchGameChanger-${{ env.APP_VERSION }}
+          name: GameCue-${{ env.APP_VERSION }}
           path: |
-            Output/TwitchGameChangerInstaller.exe
+            Output/GameCueInstaller.exe
             Output/SHA256SUMS.txt
 
       - name: Publish the release
@@ -84,14 +84,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            Output/TwitchGameChangerInstaller.exe
+            Output/GameCueInstaller.exe
             Output/SHA256SUMS.txt
           generate_release_notes: true
           body: |
-            ## Twitch Game Changer ${{ env.APP_VERSION }}
-            **Download `TwitchGameChangerInstaller.exe` and run it.** No admin rights needed.
-            Already installed? The app updates itself - look for "Update ready" in the sidebar.
+            ## GameCue ${{ env.APP_VERSION }}
+            **Download `GameCueInstaller.exe` and run it.** No admin rights needed.
+            Already installed? The app updates itself - look in **Settings**.
 
             If Windows shows "Windows protected your PC", click **More info → Run anyway**
             (the app isn't code-signed yet). Verify the download:
-            `gh attestation verify TwitchGameChangerInstaller.exe --repo ${{ github.repository }}`
+            `gh attestation verify GameCueInstaller.exe --repo ${{ github.repository }}`

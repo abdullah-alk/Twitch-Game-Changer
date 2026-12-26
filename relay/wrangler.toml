@@ -1,0 +1,7 @@
+name = "gamecue-kick"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[observability]
+enabled = false   # sign-in tokens pass through: keep no logs

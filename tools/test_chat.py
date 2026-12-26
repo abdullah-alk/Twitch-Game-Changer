@@ -24,6 +24,11 @@ assert kinds == ["stream_event", "chat_msg", "stream_event", "chat_msg"], kinds
 assert posted[0][1]["kind"] == "raid" and posted[0][1]["text"] == "42 raiders from Raider"
 assert posted[1][1]["login"] == "raider" and posted[1][1]["event"]
 assert posted[2][1]["text"] == "Fan cheered 100 bits"
+posted.clear()
+c._line(r"@first-msg=1;display-name=Newbie;login=newbie :newbie!newbie@x PRIVMSG #chan :hi all")
+c._line(r"@first-msg=0;display-name=Regular;login=regular :regular!regular@x PRIVMSG #chan :hey")
+assert [k for k, _ in posted] == ["stream_event", "chat_msg", "chat_msg"], posted
+assert posted[0][1] == {"kind": "first", "text": "Newbie chatted for the first time", "msg": "hi all"}
 # a sign-in from before followers existed keeps working; followers are just unavailable
 tw = M.Twitch.__new__(M.Twitch)
 tw.scopes = {"channel:manage:broadcast"}
@@ -50,6 +55,24 @@ c.emotes = M.Emotes("1"); c.emotes.fetch = lambda url: None
 c.badges = {"broadcaster/1": "B", "subscriber/12": "S", "moderator/1": "M"}
 m = c._msg({"badges": "broadcaster/1,subscriber/12,unknown/1", "login": "chan"}, "chan", "Chan", "hi")
 assert m["badges"] == ["B", "S"], m["badges"]
+# _send: cached images post at once; a new one is fetched off the IRC thread and the message follows
+posted = []
+c.emotes.data = {"B": b"x", "S": b"x"}
+c._send(m)
+assert posted == [m]
+import time as _t
+c.emotes.fetch = lambda url: (_t.sleep(0.05), c.emotes.data.__setitem__(url, b"y"))
+m2 = dict(m, parts=[("e", "NEW", "pog")])
+c._send(m2)
+assert posted == [m]                       # not blocked on the download
+_t.sleep(0.3)
+assert posted == [m, m2] and c.emotes.data["NEW"] == b"y", posted
+# uptime: Get Streams' started_at becomes a Unix time
+tw = M.Twitch.__new__(M.Twitch); tw.lock = threading.RLock(); tw.user_id = "1"; tw.validate = lambda: True
+tw._api = lambda *a, **k: (200, {"data": [{"type": "live", "viewer_count": 7, "started_at": "2026-12-24T10:00:00Z"}]})
+assert tw.stream_info() == {"live": True, "viewers": 7, "since": 1798106400}, tw.stream_info()
+tw._api = lambda *a, **k: (200, {"data": []})
+assert tw.stream_info() == {"live": False, "viewers": 0, "since": 0}
 print("PASS test_chat")
 
 # GIF decoder: frames match what Tk itself decodes for a real 2-frame GIF (made here with Tk)

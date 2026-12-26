@@ -104,7 +104,10 @@ assert [p["game_id"] for p in PATCHES] == ["hd"], PATCHES   # no late "Just Chat
 # ---- the app sends the right kind of request
 app = mock.MagicMock()
 app.settings = dict(M.DEFAULT_SETTINGS)
-app.twitch.connected = True
+ln = mock.MagicMock(); ln.api.NAME = "Twitch"   # one connected platform
+app.links = {"twitch": ln}
+app.connected.return_value = [ln]
+app.worker = ln.worker
 app.profiles = {}
 M.App.handle(app, "game", ("Hades", None, True))
 app.worker.request.assert_called_with("Hades", force=True, profile=None)
@@ -236,7 +239,7 @@ app.worker.wake.reset_mock()
 with mock.patch.object(M, "write_json"):
     M.App.set_setting(app, "live_only", False)
 app.worker.wake.assert_called_once()
-assert app.live_wait is None
+assert ln.live_wait is None
 print("LIVE-ONLY SETTING TESTS PASSED")
 
 # ---- VOD markers were removed: nothing ever posts to the markers endpoint, and no setting is left

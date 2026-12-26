@@ -1,6 +1,6 @@
 """
-Twitch Game Changer 2.0
-Automatically switches your Twitch category to the game you're playing.
+GameCue (was Twitch Game Changer)
+Automatically switches your Twitch and Kick category to the game you're playing.
 
 v2 is pure Python standard library (no requests / psutil / pystray / Pillow /
 cryptography), so the app is smaller, starts faster and uses less RAM and CPU
@@ -44,12 +44,14 @@ if IS_WIN:
 # ----------------------------------------------------------------------------
 # App constants
 # ----------------------------------------------------------------------------
-APP_NAME = "Twitch Game Changer"
-APP_VERSION = "2.0.2"
-GITHUB_REPO = "abdullah-alk/Twitch-Game-Changer"
+APP_NAME = "GameCue"   # the repo, exe, installer file and data folder keep the old name, so updates and sign-ins still work
+APP_VERSION = "1.0"
+ICON_FILE = "Gamecue.ico"   # made from Gamecue.png
+GITHUB_REPO = "abdullah-alk/gamecue"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
-INSTALLER_ASSET = "TwitchGameChangerInstaller.exe"  # the only file the updater will ever run
+INSTALLER_ASSET = "GameCueInstaller.exe"            # the only file the updater will ever run
+OLD_APP_ASSET = "TwitchGameChangerInstaller.exe"    # releases of Twitch Game Changer (up to 2.0.2), in the same repo
 SUMS_ASSET = "SHA256SUMS.txt"                        # published next to it by the release workflow
 FEEDBACK_URL = "https://www.instagram.com/m84t1/"
 STARTUP_MODE = "--startup" in sys.argv
@@ -71,6 +73,9 @@ CATEGORY_CACHE_FILE = APP_DIR / "category_cache.json"
 PROFILES_FILE = APP_DIR / "game_profiles.json"
 UPDATE_CHECK_FILE = APP_DIR / "last_update_check.json"
 TITLE_FILE = APP_DIR / "title_before_game.json"   # your title from before a game's profile changed it
+KICK_FILE = APP_DIR / "kick_config.json"
+KICK_CATEGORY_CACHE_FILE = APP_DIR / "kick_category_cache.json"
+KICK_TITLE_FILE = APP_DIR / "kick_title_before_game.json"
 ART_DIR = APP_DIR / "art"
 
 
@@ -138,7 +143,7 @@ def name_key(name):
     return re.sub(r"[^a-z0-9]+", "", clean_name(name).lower())
 
 
-TOKEN_HOSTS = {"id.twitch.tv", "api.twitch.tv"}
+TOKEN_HOSTS = {"id.twitch.tv", "api.twitch.tv", "id.kick.com", "api.kick.com"}
 
 
 def http(method, url, params=None, data=None, json_body=None, headers=None, timeout=10):
@@ -149,7 +154,7 @@ def http(method, url, params=None, data=None, json_body=None, headers=None, time
     if parts.scheme != "https":
         return 0, None  # never talk plain http
     if headers and "Authorization" in headers and parts.hostname not in TOKEN_HOSTS:
-        return 0, None  # a Twitch token is only ever sent to Twitch
+        return 0, None  # a sign-in token is only ever sent to Twitch or Kick
     hdrs = {"User-Agent": f"TwitchGameChanger/{APP_VERSION}", "Accept": "application/json"}
     hdrs.update(headers or {})
     body = None
@@ -171,6 +176,15 @@ def http(method, url, params=None, data=None, json_body=None, headers=None, time
         return status, (json.loads(raw) if raw else None)
     except ValueError:
         return status, None
+
+
+def unix_time(iso):
+    """'2026-12-24T10:00:00Z' as a Unix time, 0 if it isn't one."""
+    import calendar
+    try:
+        return max(0, calendar.timegm(time.strptime((iso or "")[:19], "%Y-%m-%dT%H:%M:%S")))
+    except ValueError:
+        return 0
 
 
 # ----------------------------------------------------------------------------
@@ -527,7 +541,7 @@ def strip_edition(name):
 # Game profiles: an optional stream title and tags per game. Stored apart from the game
 # list (keyed by name_key), so rescans that rebuild the list never lose them.
 # ----------------------------------------------------------------------------
-TITLE_MAX, TAGS_MAX, TAG_MAX = 140, 10, 25  # Twitch's limits
+TITLE_MAX, TAGS_MAX, TAG_MAX = 140, 10, 25  # Twitch's limits (Kick allows 10 tags too)
 
 
 def load_profiles():
@@ -569,7 +583,7 @@ def validate_profile(title, tags_text):
             seen.add(tag.lower())
             tags.append(tag)
     if len(tags) > TAGS_MAX:
-        return None, f"Twitch allows up to {TAGS_MAX} tags (you have {len(tags)})."
+        return None, f"You can use up to {TAGS_MAX} tags (you have {len(tags)})."
     prof = {}
     if title:
         prof["title"] = title
@@ -1218,6 +1232,9 @@ class Monitor:
 # Twitch
 # ----------------------------------------------------------------------------
 class Twitch:
+    NAME = "Twitch"
+    FILE, CACHE_FILE, TITLE_FILE = TWITCH_FILE, CATEGORY_CACHE_FILE, TITLE_FILE
+    JUST_CHATTING, FALLBACK, ALIASES = JUST_CHATTING, GAMES_DEMOS, CATEGORY_ALIASES
     CLIENT_ID = "bx6wngghort5hzinkao14iokr4gj43"
     SCOPES = "channel:manage:broadcast"            # required: older sign-ins have only this
     FOLLOWERS = "moderator:read:followers"         # optional: new followers in the activity feed
@@ -1225,7 +1242,7 @@ class Twitch:
     TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 
     def __init__(self):
-        c = read_json(TWITCH_FILE, {}) or {}
+        c = read_json(self.FILE, {}) or {}
         self.login = c.get("channel_name") or ""
         self.user_id = c.get("user_id")
         self.access = unprotect(c.get("access_token"))
@@ -1243,22 +1260,28 @@ class Twitch:
     def connected(self):
         return bool(self.access or self.refresh_token)
 
+    def _config(self):
+        return {"version": 2, "enabled": self.connected, "channel_name": self.login, "user_id": self.user_id,
+                "access_token": protect(self.access), "refresh_token": protect(self.refresh_token)}
+
     def save(self):
-        write_json(TWITCH_FILE, {"version": 2, "enabled": self.connected, "channel_name": self.login,
-                                 "user_id": self.user_id, "access_token": protect(self.access),
-                                 "refresh_token": protect(self.refresh_token)})
+        write_json(self.FILE, self._config())
+
+    def _app_auth(self):
+        return {"client_id": self.CLIENT_ID}
+
+    def _revoke(self, tok):
+        http("POST", "https://id.twitch.tv/oauth2/revoke", data={"client_id": self.CLIENT_ID, "token": tok}, timeout=6)
 
     def disconnect(self):
-        """Forget the tokens now; revoke the old one with Twitch in the background."""
+        """Forget the tokens now; revoke the old one in the background."""
         with self.lock:
             tok = self.access
             self.access = self.refresh_token = None
             self.user_id, self.login = None, ""
             self.save()
         if tok:
-            threading.Thread(target=http, args=("POST", "https://id.twitch.tv/oauth2/revoke"),
-                             kwargs={"data": {"client_id": self.CLIENT_ID, "token": tok}, "timeout": 6},
-                             daemon=True).start()
+            threading.Thread(target=self._revoke, args=(tok,), daemon=True).start()
 
     # -- device code sign-in (Twitch's recommended flow for desktop apps: no password and
     #    no client secret ever pass through this app, you approve on twitch.tv itself)
@@ -1272,7 +1295,7 @@ class Twitch:
                 d["verification_uri"] = "https://www.twitch.tv/activate"
             d["expires_at"] = time.time() + int(d.get("expires_in", 1800))
             return d, None
-        return None, ("offline" if st == 0 else "twitch")
+        return None, ("offline" if st == 0 else "refused")
 
     def poll_device_flow(self, d, cancel):
         """Wait for you to approve on twitch.tv. Returns (ok, reason)."""
@@ -1300,7 +1323,7 @@ class Twitch:
             elif st >= 500:
                 continue
             else:
-                return False, "twitch"
+                return False, "refused"
         return False, "expired"
 
     def _accept_tokens(self, t):
@@ -1309,7 +1332,7 @@ class Twitch:
         st, info = http("GET", "https://id.twitch.tv/oauth2/validate",
                         headers={"Authorization": "OAuth " + t["access_token"]}, timeout=8)
         if st != 200 or not info:
-            return False, ("offline" if st == 0 else "twitch")
+            return False, ("offline" if st == 0 else "refused")
         if info.get("client_id") != self.CLIENT_ID or self.SCOPES not in (info.get("scopes") or []):
             return False, "wrong_token"
         with self.lock:
@@ -1330,8 +1353,8 @@ class Twitch:
     def _refresh(self):
         if not self.refresh_token:
             return False
-        st, d = http("POST", self.TOKEN_URL, data={"client_id": self.CLIENT_ID, "grant_type": "refresh_token",
-                                                    "refresh_token": self.refresh_token})
+        st, d = http("POST", self.TOKEN_URL, data=dict(self._app_auth(), grant_type="refresh_token",
+                                                        refresh_token=self.refresh_token))
         if st == 200 and d and d.get("access_token"):
             self.access = d["access_token"]
             self.refresh_token = d.get("refresh_token", self.refresh_token)
@@ -1386,11 +1409,11 @@ class Twitch:
             return st, d
         return 0, None
 
-    @staticmethod
-    def _load_categories():
+    @classmethod
+    def _load_categories(cls):
         """Cache: name_key -> {id, name, art, at, fallback}. 2.0.0 stored [id, name, art?] lists;
         those are kept but re-checked against the matching rules the next time they're used."""
-        raw = read_json(CATEGORY_CACHE_FILE, {}) or {}
+        raw = read_json(cls.CACHE_FILE, {}) or {}
         out = {}
         if not isinstance(raw, dict):
             return out
@@ -1406,11 +1429,11 @@ class Twitch:
         return out
 
     def _save_categories(self):
-        write_json(CATEGORY_CACHE_FILE, self.categories)
+        write_json(self.CACHE_FILE, self.categories)
 
-    @staticmethod
-    def _query(game):
-        return CATEGORY_ALIASES.get(clean_name(game).lower(), clean_name(game))
+    @classmethod
+    def _query(cls, game):
+        return cls.ALIASES.get(clean_name(game).lower(), clean_name(game))
 
     def _cached(self, game):
         """The cached entry for `game` if it's still good, else None (and drops it)."""
@@ -1506,36 +1529,33 @@ class Twitch:
         url = e.get("art") or ""
         return url.replace("{width}", str(w)).replace("{height}", str(h)) if url else None
 
+    def _patch(self, category_id=None, title=None, tags=None):
+        """Change the channel; what's empty is never sent. Returns the HTTP status (204 = done)."""
+        body = {"game_id": category_id, "title": title, "tags": tags}
+        return self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
+                         json_body={k: v for k, v in body.items() if v})[0]
+
     def apply(self, game, profile=None):
         """Set the channel category for `game` (None = Just Chatting), plus the profile's title and
         tags if it has them (empty ones are never sent). Returns (ok, category name or error)."""
         with self.lock:
             if not self.connected:
-                return False, "Twitch isn't connected"
+                return False, f"{self.NAME} isn't connected"
             if not self.validate() or not self.user_id:
-                return False, ("Please reconnect Twitch" if not self.connected else "Can't reach Twitch")
-            cat = JUST_CHATTING if game is None else self.find_category(game)
+                return False, (f"Please reconnect {self.NAME}" if not self.connected else f"Can't reach {self.NAME}")
+            cat = self.JUST_CHATTING if game is None else self.find_category(game)
             if not cat:
-                return False, "Can't reach Twitch"
-            body = {"game_id": cat[0]}
-            if profile and (profile.get("title") or "").strip():
-                body["title"] = profile["title"].strip()
-            if profile and profile.get("tags"):
-                body["tags"] = list(profile["tags"])
-            st, _ = self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
-                              json_body=body)
+                return False, f"Can't reach {self.NAME}"
+            profile = profile or {}
+            st = self._patch(cat[0], (profile.get("title") or "").strip(), list(profile.get("tags") or []))
             if st == 204:
                 self.app_set_id = str(cat[0])
                 return True, cat[1]
-            return False, f"Twitch said no (error {st})" if st else "Can't reach Twitch"
+            return False, f"{self.NAME} said no (error {st})" if st else f"Can't reach {self.NAME}"
 
     def set_title(self, title):
         with self.lock:
-            if not self.validate() or not self.user_id:
-                return False
-            st, _ = self._api("PATCH", f"https://api.twitch.tv/helix/channels?broadcaster_id={self.user_id}",
-                              json_body={"title": title})
-            return st == 204
+            return bool(self.validate() and self.user_id) and self._patch(title=title) == 204
 
     def get_channel(self):
         """The channel's current {game_id, game_name, title, tags}, or None if it can't be read."""
@@ -1560,6 +1580,7 @@ class Twitch:
             return None
 
     scopes = frozenset()   # filled in by validate()
+    FOLLOW_EVERY = 5       # seconds; Twitch allows 800 requests a minute
 
     @property
     def can_followers(self):
@@ -1593,7 +1614,8 @@ class Twitch:
         return out
 
     def stream_info(self):
-        """{"live", "viewers"} from Get Streams, or None if it can't be checked right now."""
+        """{"live", "viewers", "since"} from Get Streams, or None if it can't be checked right now.
+        since: when the stream went live, as a Unix time (0 if unknown)."""
         with self.lock:
             if not self.validate() or not self.user_id:
                 return None
@@ -1601,11 +1623,241 @@ class Twitch:
             if st != 200 or d is None or not isinstance(d.get("data"), list):
                 return None
             live = next((x for x in d["data"] if x.get("type", "live") == "live"), None)
-            return {"live": bool(live), "viewers": int((live or {}).get("viewer_count") or 0)}
+            return {"live": bool(live), "viewers": int((live or {}).get("viewer_count") or 0),
+                    "since": unix_time((live or {}).get("started_at"))}
 
     def current_category(self):
         c = self.get_channel()
         return (c or {}).get("game_name") or None
+
+
+KICK_CDN = ("https://files.kick.com/", "https://ext.cdn.kick.com/")
+KICK_CLIENT_ID = "01MAQQXW0CT1YSVV770XC7VB6M"   # public, from kick.com/settings/developer
+KICK_RELAY = "https://gamecue-kick.gamecue.workers.dev"       # https address of relay/worker.mjs, which holds the Client Secret
+
+
+def kick_site(slug):
+    """A channel's public page data from kick.com (what a logged-out visitor's browser loads), or None.
+    The official API has no chat room id, follower count or sub badges; without this only those are missing."""
+    st, d = http("GET", f"https://kick.com/api/v2/channels/{urllib.parse.quote(slug)}")
+    return d if st == 200 and isinstance(d, dict) else None
+
+
+class Kick(Twitch):
+    """The same job on Kick. Kick has no device sign-in: its token endpoint always wants the app's client
+    secret, which can't ship inside the app. The relay (relay/worker.mjs) adds it; everything else goes to Kick."""
+    NAME = "Kick"
+    FILE, CACHE_FILE, TITLE_FILE = KICK_FILE, KICK_CATEGORY_CACHE_FILE, KICK_TITLE_FILE
+    JUST_CHATTING, FALLBACK = ("15", "Just Chatting"), ("242", "Games + Demos")
+    ALIASES = {
+        "counter-strike": "Counter-Strike 2",   # what cs2.exe is called on Twitch
+        "grand theft auto v": "Grand Theft Auto V (GTA)",
+        "grand theft auto v legacy": "Grand Theft Auto V (GTA)",
+        "grand theft auto v enhanced": "Grand Theft Auto V (GTA)",
+        "grand theft auto vi": "Grand Theft Auto VI (GTA)",
+        "pubg": "PUBG: Battlegrounds",
+        "tom clancy's rainbow six siege": "Rainbow Six Siege",
+    }
+    NEEDS = {"user:read", "channel:read", "channel:write"}
+    AUTH, API = "https://id.kick.com/oauth", "https://api.kick.com/public"
+    CLIENT_ID, TOKEN_URL = KICK_CLIENT_ID, KICK_RELAY + "/token"
+    PORT = 47616
+    REDIRECT = f"http://localhost:{PORT}/callback"
+    SIGN_IN_TIME = 600
+
+    def _app_auth(self):
+        return {}      # the relay adds the app's id and secret
+
+    def _revoke(self, tok):
+        http("POST", KICK_RELAY + "/revoke", data={"token": tok}, timeout=6)
+
+    # -- sign-in: the browser comes back to this PC with a one-time code (OAuth 2.1 with PKCE)
+    def start_device_flow(self):
+        import secrets
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        verifier, state, got = secrets.token_urlsafe(48), secrets.token_urlsafe(24), {}
+
+        class Handler(BaseHTTPRequestHandler):
+            timeout = 10
+
+            def do_GET(self):
+                u = urllib.parse.urlsplit(self.path)
+                q = dict(urllib.parse.parse_qsl(u.query))
+                ok = u.path == "/callback" and secrets.compare_digest(q.get("state", "").encode(), state.encode())
+                if ok:
+                    got.update(q)
+                body = (f"<!DOCTYPE html><title>{APP_NAME}</title><p>All done here. You can close this tab and go back "
+                        f"to {APP_NAME}." if ok else "Not found").encode()
+                self.send_response(200 if ok else 404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            allow_reuse_address = False   # on Windows "reuse" would let another program share the port
+        try:
+            srv = Server(("127.0.0.1", self.PORT), Handler)
+        except OSError:
+            return None, "busy"
+        srv.timeout = 0.3
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        uri = self.AUTH + "/authorize?" + urllib.parse.urlencode({
+            "response_type": "code", "client_id": self.CLIENT_ID, "redirect_uri": self.REDIRECT,
+            "scope": " ".join(sorted(self.NEEDS)), "code_challenge": challenge, "code_challenge_method": "S256",
+            "state": state})
+        return {"verification_uri": uri, "expires_at": time.time() + self.SIGN_IN_TIME, "server": srv, "got": got,
+                "verifier": verifier}, None
+
+    def poll_device_flow(self, d, cancel):
+        with d["server"] as srv:
+            while not d["got"]:
+                if cancel.is_set():
+                    return False, "cancelled"
+                if time.time() > d["expires_at"]:
+                    return False, "expired"
+                srv.handle_request()
+        if not d["got"].get("code"):
+            return False, "denied" if d["got"].get("error") == "access_denied" else "refused"
+        st, t = http("POST", self.TOKEN_URL, data=dict(
+            self._app_auth(), grant_type="authorization_code", code=d["got"]["code"], redirect_uri=self.REDIRECT,
+            code_verifier=d["verifier"]))
+        if st == 200 and t and t.get("access_token"):
+            return self._accept_tokens(t)
+        return False, "offline" if st == 0 else "refused"
+
+    def _introspect(self, tok):
+        st, d = http("POST", self.AUTH + "/token/introspect", data={}, headers={"Authorization": "Bearer " + tok}, timeout=8)
+        return st, (d or {}).get("data") or {}
+
+    def _allowed(self, info):
+        return info.get("client_id") == self.CLIENT_ID and self.NEEDS <= set((info.get("scope") or "").split())
+
+    def _accept_tokens(self, t):
+        st, info = self._introspect(t["access_token"])
+        if st != 200:
+            return False, ("offline" if st == 0 else "refused")
+        if not info.get("active") or not self._allowed(info):
+            return False, "wrong_token"
+        with self.lock:
+            before = self.access, self.refresh_token
+            self.access, self.refresh_token = t["access_token"], t.get("refresh_token")
+            self.expires_at, self.validated_at = float(info.get("exp") or 0), time.time()
+            if not self._whoami():
+                self.access, self.refresh_token = before
+                return False, "refused"
+            self.lost_login = False
+            self.save()
+        return True, "ok"
+
+    def _whoami(self):
+        c = self._channel()
+        if c:
+            self.user_id, self.login = str(c.get("broadcaster_user_id") or ""), c.get("slug") or ""
+        return bool(c and self.user_id and self.login)
+
+    def validate(self, force=False):
+        with self.lock:
+            now = time.time()
+            if self.access and (force or now - self.validated_at > 3000 or not self.expires_at):
+                st, info = self._introspect(self.access)
+                if st == 200 and info.get("active"):
+                    if not self._allowed(info):
+                        self.access = self.refresh_token = None   # permission was changed/removed
+                        self.lost_login = True
+                        self.save()
+                        return False
+                    self.validated_at, self.expires_at = now, float(info.get("exp") or 0)
+                elif st in (200, 401):
+                    self.expires_at = 1      # no longer valid: renew it below
+                else:
+                    return st == 0           # offline: keep the token, the request will be retried
+            if not self.access or now > self.expires_at - 600:
+                if not self._refresh() and (not self.access or time.time() > self.expires_at):
+                    return False
+            return bool(self.user_id) or self._whoami()
+
+    # -- the channel
+    def _channel(self):
+        st, d = self._api("GET", self.API + "/v1/channels")
+        return d["data"][0] if st == 200 and d and d.get("data") else None
+
+    def _my_channel(self):
+        with self.lock:
+            return self._channel() if self.validate() and self.user_id else None
+
+    def _patch(self, category_id=None, title=None, tags=None):
+        body = {"category_id": int(category_id) if category_id else None, "stream_title": title, "custom_tags": tags}
+        st = self._api("PATCH", self.API + "/v1/channels", json_body={k: v for k, v in body.items() if v})[0]
+        if st == 204 and title:
+            self.last_title = title
+        return st
+
+    last_title = ""   # the newest title this app saw or set
+
+    def get_channel(self):
+        c = self._my_channel()
+        if not c:
+            return None
+        cat, stream, title = c.get("category") or {}, c.get("stream") or {}, c.get("stream_title") or ""
+        game_id = str(cat.get("id") or "")
+        if not stream.get("is_live"):   # offline, Kick reports both as blank whatever they are: not a change you made
+            game_id, title = game_id or self.app_set_id or "", title or self.last_title
+        self.last_title = title or self.last_title
+        return {"game_id": game_id, "game_name": cat.get("name") or "", "title": title,
+                "tags": list(stream.get("custom_tags") or [])}
+
+    def stream_info(self):
+        c = self._my_channel()
+        if not c:
+            return None
+        s = c.get("stream") or {}
+        live = bool(s.get("is_live"))
+        return {"live": live, "viewers": int(s.get("viewer_count") or 0) if live else 0,
+                "since": unix_time(s.get("start_time")) if live else 0}
+
+    def is_live(self):
+        return (self.stream_info() or {}).get("live")
+
+    def _lookup(self, query):
+        names = []
+        for n in known_names(query):
+            for q in (n, strip_edition(n), numeral_variant(n), numeral_variant(strip_edition(n))):
+                if q and name_key(q) not in {name_key(x) for x in names}:
+                    names.append(q)
+        # /v1 is the older word search: Kick calls it deprecated, so it's only a second try and may disappear
+        for path, key in (("/v2/categories", "name"), ("/v1/categories", "q")):
+            for q in names:
+                st, d = self._api("GET", self.API + path, params={key: q.replace(",", " ")})
+                if st in (0, 401, 403, 429) or st >= 500:
+                    return None
+                items = [i for i in (((d or {}).get("data") or []) if st == 200 else []) if i.get("id") and i.get("name")]
+                best = (next((i for i in items if name_key(i["name"]) == name_key(q)), None)
+                        or next((i for i in items if same_game(query, i["name"])), None))
+                if best:
+                    return str(best["id"]), best["name"], best.get("thumbnail") or "", False
+        return self.FALLBACK[0], self.FALLBACK[1], "", True
+
+    can_followers = True
+    FOLLOW_EVERY = 20   # seconds: this one is kick.com's own page data, so ask gently
+
+    def followers(self):
+        """Kick only publishes how many followers you have, not who: each new highest count is one entry."""
+        d = kick_site(self.login) if self.login else None
+        try:
+            n = int(d["followers_count"])
+        except (TypeError, KeyError, ValueError):
+            return None
+        return [(i, "Someone") for i in range(n, max(0, n - 20), -1)]
+
+    def chat_badges(self):
+        """{months: image url} of the channel's own subscriber badges."""
+        d = kick_site(self.login) or {}
+        return {int(b["months"]): b["badge_image"]["src"] for b in d.get("subscriber_badges") or ()
+                if b.get("months") and (b.get("badge_image") or {}).get("src", "").startswith(KICK_CDN)}
 
 
 class CategoryWorker:
@@ -1681,7 +1933,7 @@ class CategoryWorker:
         """Handle one request. Returns "done", "retry" or "wait_live"."""
         t, game = self.twitch, req["game"]
         if not t.connected:
-            self.post("category", (False, "Twitch isn't connected", game))
+            self.post("category", (False, f"{t.NAME} isn't connected", game))
             return "done"
         if not req.get("category", True) and not self._title_target():
             return "done"       # nothing to put back, and the category stays
@@ -1699,9 +1951,9 @@ class CategoryWorker:
             chan = t.get_channel()  # what's set now, to protect a category you picked yourself
             if chan is None:
                 if not t.connected:
-                    self.post("category", (False, "Please reconnect Twitch", game))
+                    self.post("category", (False, f"Please reconnect {t.NAME}", game))
                     return "done"
-                self.post("category", (False, "Can't read your Twitch category, retrying", game))
+                self.post("category", (False, f"Can't read your {t.NAME} category, retrying", game))
                 return "retry"  # never change what we can't see
             if not t.app_set_id or chan["game_id"] != t.app_set_id:
                 self.post("category_kept", (chan["game_name"], game))
@@ -1709,9 +1961,9 @@ class CategoryWorker:
         ok, info = t.apply(game, req.get("profile"))
         new_title = ((req.get("profile") or {}).get("title") or "").strip()
         if ok and new_title:
-            saved = read_json(TITLE_FILE, {}) or {}
+            saved = read_json(t.TITLE_FILE, {}) or {}
             if "title" in saved:
-                write_json(TITLE_FILE, dict(saved, set=new_title))
+                write_json(t.TITLE_FILE, dict(saved, set=new_title))
         if ok:
             with self.cv:
                 self.unapplied.pop(game, None)
@@ -1724,20 +1976,21 @@ class CategoryWorker:
     def _title_target(self):
         """The title to go back to when a game closes: the fixed one, else the one from before."""
         fixed = (self.settings().get("fixed_title") or "").strip()
-        return fixed or (read_json(TITLE_FILE, {}) or {}).get("title")
+        return fixed or (read_json(self.twitch.TITLE_FILE, {}) or {}).get("title")
 
     def _titles(self, req):
         """Remember your title before a profile replaces it; put it back when the game closes
         (or a game without a profile title starts). Returns "done" or "retry"."""
         t, game = self.twitch, req["game"]
         new_title = ((req.get("profile") or {}).get("title") or "").strip()
-        saved = read_json(TITLE_FILE, {}) or {}
+        saved = read_json(t.TITLE_FILE, {}) or {}
         if game is not None and new_title:
             if "title" not in saved:
                 chan = t.get_channel()
                 if chan is None:
                     return "retry"      # never overwrite a title we couldn't save first
-                write_json(TITLE_FILE, {"title": chan["title"], "set": None})
+                if chan["title"]:       # Kick doesn't tell it while you're offline
+                    write_json(t.TITLE_FILE, {"title": chan["title"], "set": None})
             return "done"               # apply() sends the profile title
         launched_plain = game is not None and req["force"] and "title" in saved
         if game is not None and not launched_plain:
@@ -1754,7 +2007,7 @@ class CategoryWorker:
             if not t.set_title(target):
                 return "retry"
         if "title" in saved:
-            write_json(TITLE_FILE, {})
+            write_json(t.TITLE_FILE, {})
         return "done"
 
 
@@ -2427,7 +2680,7 @@ def check_for_update(force=False):
     if st != 200 or not d:
         return {"error": True} if force else None
     latest = d.get("tag_name", "")
-    if parse_version(latest) <= parse_version(APP_VERSION):
+    if parse_version(latest) <= parse_version(APP_VERSION) or release_asset(d, OLD_APP_ASSET):
         return {"available": False}
     exe = release_asset(d, INSTALLER_ASSET)
     return {"available": True, "version": latest.lstrip("vV"), "notes": d.get("body") or "",
@@ -2649,7 +2902,7 @@ class Tray:
             raise OSError("tray window")
 
         self.hicon = None
-        ico = resource_path("icon.ico")
+        ico = resource_path(ICON_FILE)
         if ico:
             self.hicon = u32.LoadImageW(None, ico, 1, 0, 0, 0x10 | 0x40)  # IMAGE_ICON, LR_LOADFROMFILE|LR_DEFAULTSIZE
         if not self.hicon and getattr(sys, "frozen", False):
@@ -2920,13 +3173,28 @@ def gif_frames(data, max_frames=48):
     return w, h, frames
 
 
+def shrink(w, h, rgba, k):
+    """RGBA pixels at 1/k size: every k x k block becomes its average colour."""
+    out = bytearray()
+    for y in range(0, h // k * k, k):
+        rows = [rgba[r * w * 4:(r + 1) * w * 4] for r in range(y, y + k)]
+        for x in range(0, w // k * k * 4, k * 4):
+            block = b"".join([row[x:x + k * 4] for row in rows])
+            alpha = block[3::4]
+            n = sum(alpha) // 255          # GIF pixels are either solid or empty (and then all zero)
+            out += bytes((sum(block[0::4]) // n, sum(block[1::4]) // n, sum(block[2::4]) // n,
+                          sum(alpha) // (k * k))) if n else b"\0\0\0\0"
+    return bytes(out)
+
+
 class Emotes:
     """Twitch, 7TV and BetterTTV emotes. Only the names are loaded up front; an image is downloaded
     the first time it appears in chat, as PNG (or GIF when animated: Tk shows its first frame)."""
-    MAX_BYTES = 512 * 1024
+    MAX_BYTES = 1024 * 1024
 
-    def __init__(self, user_id):
-        self.user_id = user_id
+    def __init__(self, user_id, platform="twitch"):
+        self.user_id, self.platform = user_id, platform
+        self.imaging = Imaging() if platform == "kick" else None   # Kick's images only come in full size
         self.names = {}     # code -> image url
         self.data = {}      # url -> bytes or None
         self.lock = threading.Lock()
@@ -2942,14 +3210,16 @@ class Emotes:
     def load(self):
         names = {}
         bttv = [self._json("https://api.betterttv.net/3/cached/emotes/global") or []]
-        u = self._json(f"https://api.betterttv.net/3/cached/users/twitch/{self.user_id}") or {}
+        u = {}                   # BetterTTV has no Kick channels, only its global emotes work there
+        if self.platform == "twitch":
+            u = self._json(f"https://api.betterttv.net/3/cached/users/twitch/{self.user_id}") or {}
         bttv.append((u.get("channelEmotes") or []) + (u.get("sharedEmotes") or []))
         for group in bttv:
             for e in group if isinstance(group, list) else ():
                 if e.get("code") and e.get("id"):
                     names[e["code"]] = f"https://cdn.betterttv.net/emote/{e['id']}/1x"
         sets = [(self._json("https://7tv.io/v3/emote-sets/global") or {}).get("emotes")]
-        sets.append(((self._json(f"https://7tv.io/v3/users/twitch/{self.user_id}") or {}).get("emote_set") or {}).get("emotes"))
+        sets.append(((self._json(f"https://7tv.io/v3/users/{self.platform}/{self.user_id}") or {}).get("emote_set") or {}).get("emotes"))
         for group in sets:     # 7TV last: a channel's 7TV emote wins over a BetterTTV one with the same name
             for e in group or ():
                 host = (e.get("data") or {}).get("host") or {}
@@ -2967,7 +3237,28 @@ class Emotes:
         if not g or len(g[2]) < 2 or g[0] * g[1] > self.MAX_ANIM_PIXELS:
             return None
         w, h, frames = g
+        k = round(h / self.EMOTE_H) if self.imaging else 1
+        if k > 1:
+            frames = [(shrink(w, h, rgba, k), d) for rgba, d in frames]
+            w, h = w // k, h // k
         return {"frames": [(base64.b64encode(png_bytes(w, h, rgba)).decode(), d) for rgba, d in frames]}
+
+    EMOTE_H, BADGE_H = 32, 18
+
+    def _still(self, b, height):
+        """A full-size Kick image as a small PNG, or None."""
+        w, h = struct.unpack(">II", b[16:24]) if b.startswith(b"\x89PNG") else struct.unpack("<HH", b[6:10])
+        if not w or not h or max(w, h) > 4096:
+            return None
+        import tempfile
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            src, dst = os.path.join(d, "a"), os.path.join(d, "b.png")
+            with open(src, "wb") as f:
+                f.write(b)
+            if not self.imaging.fit_png(src, dst, max(1, min(height * 4, round(w * height / h))), height):
+                return None
+            with open(dst, "rb") as f:
+                return f.read()
 
     def fetch(self, url):
         with self.lock:
@@ -2982,6 +3273,8 @@ class Emotes:
                 b = None
             elif b.startswith(b"GIF8"):
                 b = self._animated(b) or b
+            if self.imaging and isinstance(b, bytes) and url.startswith(KICK_CDN):
+                b = self._still(b, self.EMOTE_H if "/emotes/" in url else self.BADGE_H)
         except Exception:
             b = None
         with self.lock:
@@ -2994,15 +3287,17 @@ class TwitchChat:
     """Reads your channel's chat anonymously (Twitch IRC over TLS, no extra permission). Messages go to
     the chat view; subs, gifts, raids and cheers also go to the activity feed."""
     HOST, PORT = "irc.chat.twitch.tv", 6697
+    PLATFORM = "twitch"
     EVENT_KINDS = {"sub": "sub", "resub": "sub", "subgift": "gift", "submysterygift": "gift",
                    "giftpaidupgrade": "sub", "primepaidupgrade": "sub", "raid": "raid", "announcement": "note"}
 
     def __init__(self, login, user_id, post, emotes_on, twitch=None):
         self.login, self.post, self.twitch = login.lower(), post, twitch
-        self.emotes = Emotes(user_id) if emotes_on and user_id else None
+        self.emotes = Emotes(user_id, self.PLATFORM) if emotes_on and user_id else None
         self.badges = {}    # "set/version" -> image url
         self.stop_ev = threading.Event()
         self.sock = None
+        self.wait = 2       # seconds before connecting again; doubles while it keeps failing
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -3016,8 +3311,6 @@ class TwitchChat:
             pass
 
     def _run(self):
-        import ssl
-        import random
         if self.emotes:
             self.emotes.load()
             if self.twitch:
@@ -3025,26 +3318,10 @@ class TwitchChat:
                     self.badges = self.twitch.chat_badges()
                 except Exception:
                     self.badges = {}
-        wait = 2
         while not self.stop_ev.is_set():
             self.post("chat_state", "connecting")
             try:
-                raw = socket.create_connection((self.HOST, self.PORT), timeout=15)
-                self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.HOST)
-                self.sock.settimeout(400)   # Twitch pings about every 5 minutes
-                nick = f"justinfan{random.randint(10000, 99999)}"
-                self.sock.sendall(f"CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\nNICK {nick}\r\n"
-                                  f"JOIN #{self.login}\r\n".encode())
-                buf = b""
-                while not self.stop_ev.is_set():
-                    chunk = self.sock.recv(65536)
-                    if not chunk:
-                        break
-                    buf += chunk
-                    *lines, buf = buf.split(b"\r\n")
-                    for ln in lines:
-                        self._line(ln.decode("utf-8", "replace"))
-                    wait = 2
+                self._session()
             except Exception:
                 pass
             finally:
@@ -3055,8 +3332,29 @@ class TwitchChat:
             if self.stop_ev.is_set():
                 return
             self.post("chat_state", "offline")
-            self.stop_ev.wait(wait)
-            wait = min(60, wait * 2)
+            self.stop_ev.wait(self.wait)
+            self.wait = min(60, self.wait * 2)
+
+    def _session(self):
+        """Connect and read until the connection ends."""
+        import ssl
+        import random
+        raw = socket.create_connection((self.HOST, self.PORT), timeout=15)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.HOST)
+        self.sock.settimeout(400)   # Twitch pings about every 5 minutes
+        nick = f"justinfan{random.randint(10000, 99999)}"
+        self.sock.sendall(f"CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\nNICK {nick}\r\n"
+                          f"JOIN #{self.login}\r\n".encode())
+        buf = b""
+        while not self.stop_ev.is_set():
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            *lines, buf = buf.split(b"\r\n")
+            for ln in lines:
+                self._line(ln.decode("utf-8", "replace"))
+            self.wait = 2
 
     def _line(self, line):
         if line.startswith("PING"):
@@ -3073,7 +3371,9 @@ class TwitchChat:
                 n = int(tags["bits"]) if tags["bits"].isdigit() else 0
                 self.post("stream_event", {"kind": "cheer", "text": f"{name} cheered {n:,} bit{'s' if n != 1 else ''}",
                                            "msg": text})
-            self.post("chat_msg", self._msg(tags, nick, name, text))
+            if tags.get("first-msg") == "1":   # Twitch flags someone's first message ever in this channel
+                self.post("stream_event", {"kind": "first", "text": f"{name} chatted for the first time", "msg": text})
+            self._send(self._msg(tags, nick, name, text))
         elif cmd == "USERNOTICE":
             kind = self.EVENT_KINDS.get(tags.get("msg-id"))
             system = tags.get("system-msg") or ""
@@ -3084,7 +3384,7 @@ class TwitchChat:
                 self.post("stream_event", ev)
                 m = self._msg(tags, nick, tags.get("display-name") or nick, text or "")
                 m["event"] = system
-                self.post("chat_msg", m)
+                self._send(m)
         elif cmd == "CLEARCHAT":
             self.post("chat_clear", text.lower() if text else None)
         elif cmd == "CLEARMSG":
@@ -3095,15 +3395,206 @@ class TwitchChat:
         badges = []
         if self.emotes:
             badges = [self.badges[b] for b in (tags.get("badges") or "").split(",") if b in self.badges][:4]
-            for url in badges + [p[1] for p in parts if p[0] == "e"]:
-                self.emotes.fetch(url)
         else:
             parts = [("t", "".join(p[-1] if p[0] == "e" else p[1] for p in parts))]
         return {"id": tags.get("id"), "login": tags.get("login") or nick, "name": name, "badges": badges, "color": tags.get("color") or "", "parts": parts}
 
+    EMOTE_WAIT = 1.0   # seconds a message with a never-seen emote waits for its image
+
+    def _send(self, m):
+        """Post a message right away, or, if it has images not downloaded yet, from a helper thread once
+        they are (all at once, at most EMOTE_WAIT), so the IRC reader never stalls on a download."""
+        todo = [u for u in dict.fromkeys(m["badges"] + [p[1] for p in m["parts"] if p[0] == "e"])
+                if self.emotes and u not in self.emotes.data]
+        if not todo:
+            self.post("chat_msg", m)
+            return
+
+        def work():
+            ts = [threading.Thread(target=self.emotes.fetch, args=(u,), daemon=True) for u in todo]
+            for t in ts:
+                t.start()
+            end = time.monotonic() + self.EMOTE_WAIT
+            for t in ts:
+                t.join(max(0, end - time.monotonic()))
+            self.post("chat_msg", m)
+        threading.Thread(target=work, daemon=True).start()
+
+
+class WebSocket:
+    """Just enough of a WebSocket client (RFC 6455) to read a chat."""
+    MAX = 4 * 1024 * 1024
+
+    def __init__(self, url, origin):
+        import ssl
+        u = urllib.parse.urlsplit(url)
+        if u.scheme != "wss" or not (u.hostname or "").endswith(".kick.com"):
+            raise OSError("not a Kick address")
+        raw = socket.create_connection((u.hostname, u.port or 443), timeout=15)
+        try:
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname)
+            self.sock.sendall((f"GET {u.path or '/'} HTTP/1.1\r\nHost: {u.hostname}\r\nOrigin: {origin}\r\n"
+                               "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                               f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n").encode())
+            self.f = self.sock.makefile("rb")
+            if b" 101 " not in self.f.readline(1024):
+                raise OSError("no websocket")
+            while self.f.readline(8192).strip():
+                pass
+        except Exception:
+            raw.close()
+            raise
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)   # wakes the reader: close() alone waits for its next message
+        finally:
+            self.sock.close()
+
+    def send(self, text, op=1):
+        b = text if isinstance(text, bytes) else text.encode()
+        mask, n = os.urandom(4), len(b)
+        size = bytes([0x80 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n) if n < 65536 else b"\xff" + struct.pack(">Q", n)
+        self.sock.sendall(bytes([0x80 | op]) + size + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(b)))
+
+    def _read(self, n):
+        b = self.f.read(n)
+        if len(b) < n:
+            raise OSError("connection closed")
+        return b
+
+    def recv(self):
+        """The next text message, or None once the server closes."""
+        out = b""
+        while True:
+            a, n = self._read(2)
+            n &= 127
+            if n > 125:
+                n = struct.unpack(">H", self._read(2))[0] if n == 126 else struct.unpack(">Q", self._read(8))[0]
+            if n + len(out) > self.MAX:
+                raise OSError("message too big")
+            b, op = self._read(n), a & 15
+            if op == 8:
+                return None
+            if op == 9:
+                self.send(b, 10)
+            elif op < 3:
+                out += b
+                if a & 0x80:
+                    return out.decode("utf-8", "replace")
+
+
+KICK_EMOTE = re.compile(r"\[emote:(\d+):([^\]]*)\]")
+
+
+class KickChat(TwitchChat):
+    """Your Kick chat, read like a logged-out visitor on kick.com does (its official API only sends chat to
+    web servers). Kick can change this without notice; the category, title and tags don't depend on it."""
+    PLATFORM = "kick"
+    REALTIME = "https://web.kick.com/api/v1/realtime"
+
+    def _token(self, cid):
+        st, d = http("POST", self.REALTIME + "/auth/connection", json_body={"client_id": cid})
+        return d["data"]["token"]
+
+    def _session(self):
+        import uuid
+        site = kick_site(self.login)
+        room, chan, cid = site["chatroom"]["id"], site["id"], str(uuid.uuid4())
+        st, d = http("POST", self.REALTIME + "/connection", json_body={
+            "client": {"id": cid, "type": "web"}, "capabilities": {"accepted_providers": [{"provider": "centrifugo"}]}})
+        url = next(c["credentials"]["url"] for c in d["data"]["connections"] if c["provider"] == "centrifugo")
+        ws = self.sock = WebSocket(url, "https://kick.com")
+        ws.sock.settimeout(90)   # the server pings about every 25 seconds
+        ws.send(json.dumps({"id": 1, "connect": {"token": self._token(cid), "name": "js"}}))
+        subs = (f"chatrooms.{room}.v2", f"chatrooms.{room}", f"chatroom_{room}", f"channel_{chan}")
+        renew = None
+        while not self.stop_ev.is_set():
+            text = ws.recv()
+            if text is None:
+                return
+            for line in text.split("\n"):
+                m = json.loads(line) if line.strip() else None
+                if m is None:
+                    continue
+                if not m:                        # {} is a ping, answered the same way
+                    ws.send("{}")
+                    if renew and time.monotonic() > renew:
+                        renew = None
+                        ws.send(json.dumps({"id": 3, "refresh": {"token": self._token(cid)}}))
+                elif "error" in m:
+                    raise OSError("refused")
+                elif "connect" in m or "refresh" in m:
+                    r = m.get("connect") or m.get("refresh") or {}
+                    if r.get("ttl"):
+                        renew = time.monotonic() + max(60, r["ttl"] - 120)
+                    if "connect" in m:
+                        for s in subs:
+                            ws.send(json.dumps({"id": 2, "subscribe": {"channel": s}}))
+                        self.post("chat_state", "connected")
+                        self.wait = 2
+                else:
+                    ev = ((m.get("push") or {}).get("pub") or {}).get("data") or {}
+                    try:
+                        data = ev.get("data")
+                        self._event(ev.get("event") or "", json.loads(data) if isinstance(data, str) else data or {})
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        pass                     # one odd event never drops the connection
+
+    def _event(self, name, d):
+        name = name.rsplit("\\", 1)[-1]
+        if name == "ChatMessageEvent":
+            self._send(self._chat(d))
+        elif name == "MessageDeletedEvent":
+            self.post("chat_delete", d["message"]["id"])
+        elif name == "UserBannedEvent":
+            self.post("chat_clear", d["user"]["slug"])
+        elif name == "ChatroomClearEvent":
+            self.post("chat_clear", None)
+        elif name == "SubscriptionEvent":
+            n = int(d.get("months") or 1)
+            self._activity("sub", d["username"], f"{d['username']} subscribed" + (f" for {n} months" if n > 1 else ""))
+        elif name == "GiftedSubscriptionsEvent":
+            if (d.get("chunk_details") or {}).get("chunk_index"):
+                return                           # a big gift comes in parts: only the first one counts
+            who, n = d.get("gifter_username") or "Someone", int(d.get("gifted_total") or len(d.get("gifted_usernames") or ()) or 1)
+            self._activity("gift", who, f"{who} gifted {n:,} sub{'' if n == 1 else 's'}")
+        elif name == "StreamHostedEvent":
+            who, n = d["user"]["username"], int(d["message"].get("numberOfViewers") or 0)
+            self._activity("raid", who, f"{who} is hosting you with {n:,} viewer{'' if n == 1 else 's'}")
+        elif name == "KicksGifted":
+            who, g = d["sender"]["username"], d["gift"]
+            self._activity("cheer", who, f"{who} sent {g.get('name') or 'a gift'} ({int(g.get('amount') or 0):,} Kicks)",
+                           d.get("message") or "")
+
+    def _activity(self, kind, who, text, msg=""):
+        self.post("stream_event", {"kind": kind, "text": text, "msg": msg})
+        self._send({"id": None, "login": who.lower(), "name": who, "badges": [], "color": "", "parts": [("t", msg)],
+                    "event": text})
+
+    def _chat(self, d):
+        who, parts, text = d["sender"], [], d.get("content") or ""
+        ident = who.get("identity") or {}
+        names, at = self.emotes.names if self.emotes else {}, 0
+        for e in KICK_EMOTE.finditer(text):
+            parts += chat_parts(text[at:e.start()], "", names) if e.start() > at else []
+            parts.append(("e", f"{KICK_CDN[0]}emotes/{e[1]}/fullsize", e[2]) if self.emotes else ("t", e[2]))
+            at = e.end()
+        parts += chat_parts(text[at:], "", names) if at < len(text) else []
+        badges = []
+        if self.emotes:
+            for b in ident.get("badges") or ():
+                have = [m for m in self.badges if m <= int(b.get("count") or 0)] if b.get("type") == "subscriber" else []
+                badges += [self.badges[max(have)]] if have else []
+            badges += [b["image_url"] for b in ident.get("badges_v2") or ()
+                       if str(b.get("image_url") or "").startswith(KICK_CDN) and b.get("selected", True)]
+        return {"id": d.get("id"), "login": who.get("slug") or who["username"], "name": who["username"],
+                "badges": badges[:4], "color": ident.get("color") or "", "parts": parts}
+
 
 class FollowWatch:
-    """New followers, from Twitch's follower list every 30 seconds (the first look only notes who's there)."""
+    """New followers, from Twitch's follower list every few seconds (the first look only notes who's there)."""
+    EVERY = 5   # seconds; Twitch allows 800 requests a minute
 
     def __init__(self, twitch, post):
         self.twitch, self.post = twitch, post
@@ -3130,11 +3621,12 @@ class FollowWatch:
                 seen = (seen or set()) | {uid for uid, _ in got}
                 if len(seen) > 5000:
                     seen = {uid for uid, _ in got}
-            self.stop_ev.wait(30)
+            self.stop_ev.wait(self.EVERY)
 
 
 class ViewerWatch:
-    """Your viewer count, from Twitch's Get Streams once a minute."""
+    """Your viewer count and uptime, from Twitch's Get Streams every few seconds."""
+    EVERY = 10   # seconds; Twitch itself refreshes viewer_count about this often or slower
 
     def __init__(self, twitch, post):
         self.twitch, self.post = twitch, post
@@ -3154,7 +3646,7 @@ class ViewerWatch:
                 info = None
             if not self.stop_ev.is_set():
                 self.post("viewers", info)
-            self.stop_ev.wait(60)
+            self.stop_ev.wait(self.EVERY)
 
 
 def dark_title_bar(hwnd, color="#0b0b0d"):
@@ -3279,7 +3771,7 @@ class UI:
             self.view.push(kind, data)
 
 
-ALLOWED_LINKS = ("https://www.twitch.tv/", "https://twitch.tv/", "https://github.com/", "https://www.instagram.com/")
+ALLOWED_LINKS = ("https://www.twitch.tv/", "https://twitch.tv/", "https://kick.com/", "https://github.com/", "https://www.instagram.com/")
 
 
 class Api:
@@ -3342,17 +3834,17 @@ class Api:
         self._do(self._app.add_manual_game, name, folder)
         return {"ok": True}
 
-    def connect(self):
-        self._do(self._app.connect)
+    def connect(self, key):
+        self._do(self._app.connect, key)
 
-    def cancel_connect(self):
-        self._do(self._app.cancel_connect)
+    def cancel_connect(self, key):
+        self._do(self._app.cancel_connect, key)
 
-    def open_activation(self):
-        self._do(self._app.open_activation)
+    def open_activation(self, key):
+        self._do(self._app.open_activation, key)
 
-    def disconnect(self):
-        self._do(self._app.disconnect)
+    def disconnect(self, key):
+        self._do(self._app.disconnect, key)
 
     def check_updates(self):
         self._do(self._app.on_update_click)
@@ -3374,16 +3866,52 @@ class Api:
     def feedback(self):
         webbrowser.open(FEEDBACK_URL)
 
-    def channel(self):
-        login = self._app.twitch.login
+    def channel(self, key):
+        login = self._app.links[key].api.login
         if login:
-            webbrowser.open(f"https://twitch.tv/{urllib.parse.quote(login)}")
+            webbrowser.open({"twitch": "https://twitch.tv/", "kick": "https://kick.com/"}[key] + urllib.parse.quote(login))
 
 
 DEFAULT_SETTINGS = {"detection": True, "back_to_chatting": True, "notifications": True, "tray_hint_shown": False,
                     "setup_done": False, "view": "grid", "live_only": False, "fixed_title": "",
                     "chat": False, "activity": False, "viewers": False, "chat_anim": True}   # stream tools: off = never loaded
 EXTRAS = ("chat", "activity", "viewers")
+
+
+class Link:
+    """One platform in the app: its sign-in, its category, and its chat, viewers and followers."""
+
+    def __init__(self, key, api, chat_class, app):
+        self.key, self.api, self.chat_class = key, api, chat_class
+        self.post = lambda kind, p=None: app.post("link", (self, kind, p))
+        self.worker = CategoryWorker(api, self.post, settings=lambda: app.settings)
+        self.status = {}         # the category line: name, at, busy, error, kept
+        self.live_wait = None    # "offline"/"unknown" while a change waits for you to go live
+        self.device = None       # the sign-in while it runs
+        self.device_cancel = None
+        self.error = None
+        self.chat = None           # while chat or the activity feed is on
+        self.chat_state = None
+        self.viewer_watch = None   # ViewerWatch while the viewer count is on
+        self.follow_watch = None   # FollowWatch while the activity feed is on (and allowed)
+        self.stream = None         # {"live", "viewers", "since"}
+
+    def stop_tools(self):
+        for t in (self.chat, self.viewer_watch, self.follow_watch):
+            if t:
+                t.stop()
+
+    def snapshot(self, settings):
+        a, st = self.api, dict(self.status)
+        if st.get("at"):
+            st["ago"] = ago(st["at"])
+        return {"name": a.NAME, "connected": a.connected, "login": a.login, "lost_login": a.lost_login,
+                "followers_ok": a.can_followers, "checked": ago(a.validated_at) or "Not yet", "error": self.error,
+                "device": {"code": self.device.get("user_code", ""), "expires_at": self.device.get("expires_at", 0)}
+                if self.device else None,
+                "category": st, "live_wait": self.live_wait if settings.get("live_only") else None,
+                "chat_state": self.chat_state if self.chat else None,
+                "stream": self.stream if settings["viewers"] else None}
 
 
 class App:
@@ -3400,32 +3928,21 @@ class App:
         self.first_run = loaded is None
         self.games = [g for g in (loaded or []) if name_key(g.name) not in self.excluded_keys()]
         self.profiles = load_profiles()   # name_key -> {name, title?, tags?}
-        self.twitch = Twitch()
+        self.links = {"twitch": Link("twitch", Twitch(), TwitchChat, self), "kick": Link("kick", Kick(), KickChat, self)}
         self.monitor = Monitor(self.post)
-        self.worker = CategoryWorker(self.twitch, self.post, settings=lambda: self.settings)
-        self.live_wait = None    # "offline"/"unknown" while a change waits for you to go live
         self.running_names = set()
-        self.category_status = {}
         self.update_info = None
         self.update_state = None  # None / {"busy", "progress", "error", "done"} while installing
         self.scanning = None     # None, "manual" (you clicked Scan) or "auto" (the quiet hourly scan)
         self.scan_label = None
         self.on_air_since = None
-        self.device = None       # Twitch device sign-in while it runs
-        self.device_cancel = None
-        self.connect_error = None
         self.ui = UI()
         self.toast = Toast(self.ui)
-        self.art = ArtStore(self.twitch, self.post, *ART_SIZES)
+        self.art = ArtStore(self.links["twitch"].api, self.post, *ART_SIZES)
         self._push_job = None
         self.instance_sock = instance_sock
         self.focused = True        # the window is in front (no Windows notifications then)
         self.hidden_games = {}     # name_key -> Game hidden this session, so Restore brings it straight back
-        self.chat = None           # TwitchChat while chat or the activity feed is on
-        self.chat_state = None
-        self.viewer_watch = None   # ViewerWatch while the viewer count is on
-        self.follow_watch = None   # FollowWatch while the activity feed is on (and Twitch allowed it)
-        self.stream = None         # {"live", "viewers"}
         self.stream_events = []    # subs, gifts, raids, cheers, newest first
 
         self.tray = Tray(APP_NAME, lambda ev: self.post("tray", ev), self.tray_menu)
@@ -3437,6 +3954,9 @@ class App:
             self.monitor.start()
         self.root.after(150, self._pump)
         self.root.after(600, self._startup_tasks)
+
+    def connected(self):
+        return [ln for ln in self.links.values() if ln.api.connected]
 
     # -- plumbing
     def post(self, kind, payload=None):
@@ -3482,29 +4002,17 @@ class App:
             gs.append({"key": k, "name": g.name, "platforms": g.platforms or ["Other"], "manual": g.manual,
                        "dirs": g.dirs[:4], "playing": g.name in self.running_names,
                        "profile": {"title": prof.get("title", ""), "tags": prof.get("tags", [])} if prof else None})
-        tw = self.twitch
-        dev = None
-        if self.device:
-            dev = {"code": self.device.get("user_code", ""), "expires_at": self.device.get("expires_at", 0)}
-        st = dict(self.category_status)
-        if st.get("at"):
-            st["ago"] = ago(st["at"])
         return {
             "version": APP_VERSION, "games": gs, "hidden": sorted(self.excluded, key=str.lower),
             "settings": {k: self.settings.get(k) for k in DEFAULT_SETTINGS},
-            "twitch": {"connected": tw.connected, "login": tw.login, "lost_login": tw.lost_login,
-                       "followers_ok": tw.can_followers,
-                       "checked": ago(tw.validated_at) or "Not yet", "device": dev, "error": self.connect_error},
-            "category": st, "live_wait": self.live_wait if self.settings.get("live_only") else None,
+            "twitch": self.links["twitch"].snapshot(self.settings), "kick": self.links["kick"].snapshot(self.settings),
             "current": self.monitor.current if self.settings["detection"] else None,
             "on_air_since": self.on_air_since, "now": time.time(),
             "scanning": self.scanning == "manual", "scan_label": self.scan_label,
             "update": self.update_info if (self.update_info or {}).get("available") else None,
             "update_state": self.update_state,
-            "chat_state": self.chat_state if self.chat else None,
-            "stream": self.stream if self.settings["viewers"] else None,
             "events": self.stream_events[:30] if self.settings["activity"] else [],
-            "setup": {"twitch": tw.connected, "games": bool(self.games), "detection": self.settings["detection"]},
+            "setup": {"account": bool(self.connected()), "games": bool(self.games), "detection": self.settings["detection"]},
         }
 
     def art_path(self, kind, key):
@@ -3519,8 +4027,8 @@ class App:
     def _startup_tasks(self):
         if self.first_run:
             self.scan()
-        if self.twitch.connected:
-            self.refresh_current_category()
+        for ln in self.connected():
+            self.refresh_current_category(ln)
         threading.Thread(target=lambda: self.post("update", check_for_update()), daemon=True).start()
         self.root.after(self.AUTO_SCAN_EVERY * 1000, self._auto_scan)
         self.apply_extras()
@@ -3528,10 +4036,10 @@ class App:
         self._tick_ui()
 
     def _token_upkeep(self):
-        if self.twitch.connected:
-            def work():
-                self.twitch.validate()
-                self.post("call", self.apply_extras)   # now we know which permissions Twitch granted
+        for ln in self.connected():
+            def work(ln=ln):
+                ln.api.validate()
+                self.post("call", self.apply_extras)   # now we know which permissions were granted
             threading.Thread(target=work, daemon=True).start()
         self.root.after(30 * 60 * 1000, self._token_upkeep)
 
@@ -3545,23 +4053,24 @@ class App:
     def handle(self, kind, p):
         if kind == "game":
             game, prev, launched = p
+            on = self.connected()
             if game:
                 self.on_air_since = time.time()   # on air with this game since now
                 self.ui.push("flash")
                 self.toast.show(f"{game} detected", "game")
-                extra = ", updating your Twitch category" if self.twitch.connected else ""
+                extra = f", updating your {' and '.join(ln.api.NAME for ln in on)} category" if on else ""
                 self.notify(f"{game} detected", f"Now playing {game}{extra}.")
-                if self.twitch.connected:
+                for ln in on:
                     # a new launch always sets the category; going back to a game that was already
-                    # running only does if you haven't picked another category on Twitch yourself
-                    self.worker.request(game, force=launched,
-                                        profile=self.profiles.get(name_key(game)) if launched else None)
+                    # running only does if you haven't picked another category there yourself
+                    ln.worker.request(game, force=launched,
+                                      profile=self.profiles.get(name_key(game)) if launched else None)
             else:
                 self.on_air_since = None
                 if prev:
                     self.toast.show(f"{prev} closed", "info")
-                if self.twitch.connected:
-                    self.worker.request(None, force=False, category=self.settings["back_to_chatting"])
+                for ln in on:
+                    ln.worker.request(None, force=False, category=self.settings["back_to_chatting"])
             if self.tray_ok:
                 self.tray.set_tooltip(f"{APP_NAME} - " + (f"Playing {game}" if game else "No game running"))
             self.refresh()
@@ -3572,41 +4081,14 @@ class App:
                     self.art.note_exe(g, self.monitor.seen_exe.get(n))
             self.running_names = set(p)
             self.refresh()
-        elif kind == "category_busy":
-            self.category_status = dict(self.category_status, busy=True, error=None)
-            self.refresh()
-        elif kind == "category":
-            ok, info, game = p
-            if ok:
-                self.category_status = {"name": info, "at": time.time()}
-            else:
-                self.category_status = dict(self.category_status, busy=False, error=info)
-                self.notify("Couldn't change your Twitch category", str(info))
-                if not self.twitch.connected:
-                    self.toast.show("Twitch sign-in expired, reconnect to continue", "warn")
-                    self.apply_extras()
-            self.refresh()
-        elif kind == "live_wait":
-            self.live_wait = p if self.settings.get("live_only") else None
-            self.refresh()
-        elif kind == "category_kept":
-            name, game = p
-            self.category_status = {"name": name or self.category_status.get("name"), "at": time.time(), "kept": True}
-            self.refresh()
-        elif kind == "current_category":
-            if p:
-                self.category_status = dict(self.category_status, name=p)
-            self.refresh()
+        elif kind == "link":
+            self.handle_link(*p)
         elif kind == "scan_progress":
             if self.scanning == "manual":
                 self.scan_label = f"Looking for {p} games…"
                 self.refresh()
         elif kind == "scan_done":
             self.finish_scan(p)
-        elif kind == "device":
-            self.device_started(p)
-        elif kind == "device_done":
-            self.device_finished(p)
         elif kind == "update":
             if p and p.get("available"):
                 self.update_info = p
@@ -3634,24 +4116,50 @@ class App:
                 self.quit()
         elif kind == "call":
             p()
+
+    def handle_link(self, ln, kind, p):
+        """Events from one platform's threads."""
+        if kind == "category_busy":
+            ln.status = dict(ln.status, busy=True, error=None)
+        elif kind == "category":
+            ok, info, game = p
+            if ok:
+                ln.status = {"name": info, "at": time.time()}
+            else:
+                ln.status = dict(ln.status, busy=False, error=info)
+                self.notify(f"Couldn't change your {ln.api.NAME} category", str(info))
+                if not ln.api.connected:
+                    self.toast.show(f"{ln.api.NAME} sign-in expired, reconnect to continue", "warn")
+                    self.apply_extras()
+        elif kind == "live_wait":
+            ln.live_wait = p if self.settings.get("live_only") else None
+        elif kind == "category_kept":
+            name, game = p
+            ln.status = {"name": name or ln.status.get("name"), "at": time.time(), "kept": True}
+        elif kind == "current_category":
+            if p:
+                ln.status = dict(ln.status, name=p)
+        elif kind == "device":
+            self.device_started(ln, p)
+        elif kind == "device_done":
+            self.device_finished(ln, p)
         elif kind == "chat_state":
-            if self.chat:
-                self.chat_state = p
-                self.refresh()
+            if ln.chat:
+                ln.chat_state = p
         elif kind in ("chat_msg", "chat_clear", "chat_delete"):
-            if self.chat and self.settings["chat"]:
-                self.ui.push(kind, p)
+            if ln.chat and self.settings["chat"]:
+                self.ui.push(kind, dict(p, platform=ln.key) if kind == "chat_msg" else (ln.key, p) if kind == "chat_clear" else p)
+            return
         elif kind == "stream_event":
             if self.settings["activity"]:
-                self.stream_events.insert(0, dict(p, t=time.time()))
+                self.stream_events.insert(0, dict(p, t=time.time(), platform=ln.key))
                 del self.stream_events[50:]
                 if p["kind"] == "raid":
                     self.notify("Incoming raid", p["text"])
-                self.refresh()
         elif kind == "viewers":
-            if self.viewer_watch:
-                self.stream = p
-                self.refresh()
+            if ln.viewer_watch:
+                ln.stream = p
+        self.refresh()
 
     # -- library actions
     def excluded_keys(self):
@@ -3822,9 +4330,10 @@ class App:
         if key in EXTRAS:
             self.apply_extras(restart_chat=key == "chat")
         if key == "live_only":
-            if not value:
-                self.live_wait = None
-            self.worker.wake()  # a change that was waiting goes out now (or waits, if turned on)
+            for ln in self.links.values():
+                if not value:
+                    ln.live_wait = None
+                ln.worker.wake()  # a change that was waiting goes out now (or waits, if turned on)
 
     def set_setting_ui(self, key, value):
         self.set_setting(key, value if key in ("view", "fixed_title") else bool(value))
@@ -3860,111 +4369,122 @@ class App:
 
     def apply_extras(self, restart_chat=False):
         """Start or stop the stream tools to match Settings. Off means no thread and no connection."""
-        s, tw = self.settings, self.twitch
-        want_chat = bool((s["chat"] or s["activity"]) and tw.connected and tw.login)
-        if self.chat and (not want_chat or restart_chat or self.chat.login != tw.login.lower()):
-            self.chat.stop()
-            self.chat, self.chat_state = None, None
+        s, stopped = self.settings, []
+        for ln in self.links.values():
+            a = ln.api
+            want_chat = bool((s["chat"] or s["activity"]) and a.connected and a.login)
+            if ln.chat and (not want_chat or restart_chat or ln.chat.login != a.login.lower()):
+                ln.chat.stop()
+                ln.chat, ln.chat_state = None, None
+                stopped.append(ln.key)
+        if stopped and any(ln.chat for ln in self.links.values()):
+            for key in stopped:
+                self.ui.push("chat_clear", (key, None))   # the other platform's messages stay
+        elif stopped:
             self.ui.push("chat_reset")
-        if want_chat and not self.chat:
-            self.chat = TwitchChat(tw.login, tw.user_id, self.post, emotes_on=s["chat"], twitch=tw)
-            self.chat.start()
-        want_viewers = bool(s["viewers"] and tw.connected)
-        if self.viewer_watch and not want_viewers:
-            self.viewer_watch.stop()
-            self.viewer_watch, self.stream = None, None
-        elif want_viewers and not self.viewer_watch:
-            self.viewer_watch = ViewerWatch(tw, self.post)
-            self.viewer_watch.start()
-        want_follows = bool(s["activity"] and tw.connected and tw.can_followers)
-        if self.follow_watch and not want_follows:
-            self.follow_watch.stop()
-            self.follow_watch = None
-        elif want_follows and not self.follow_watch:
-            self.follow_watch = FollowWatch(tw, self.post)
-            self.follow_watch.start()
+        for ln in self.links.values():
+            a = ln.api
+            if not ln.chat and (s["chat"] or s["activity"]) and a.connected and a.login:
+                ln.chat = ln.chat_class(a.login, a.user_id, ln.post, emotes_on=s["chat"], twitch=a)
+                ln.chat.start()
+            want_viewers = bool(s["viewers"] and a.connected)
+            if ln.viewer_watch and not want_viewers:
+                ln.viewer_watch.stop()
+                ln.viewer_watch, ln.stream = None, None
+            elif want_viewers and not ln.viewer_watch:
+                ln.viewer_watch = ViewerWatch(a, ln.post)
+                ln.viewer_watch.start()
+            want_follows = bool(s["activity"] and a.connected and a.can_followers)
+            if ln.follow_watch and not want_follows:
+                ln.follow_watch.stop()
+                ln.follow_watch = None
+            elif want_follows and not ln.follow_watch:
+                ln.follow_watch = FollowWatch(a, ln.post)
+                ln.follow_watch.EVERY = a.FOLLOW_EVERY
+                ln.follow_watch.start()
         if not s["activity"]:
             self.stream_events = []
         self.refresh()
 
-    # -- twitch
-    def refresh_current_category(self):
+    # -- Twitch and Kick
+    def refresh_current_category(self, ln):
         def work():
-            self.post("current_category", self.twitch.current_category())
+            ln.post("current_category", ln.api.current_category())
         threading.Thread(target=work, daemon=True).start()
 
     def setup_complete(self):
-        return bool(self.twitch.connected and self.games and self.settings["detection"])
+        return bool(self.connected() and self.games and self.settings["detection"])
 
-    def connect(self):
-        """Start Twitch's device sign-in: the code shows in the app and twitch.tv opens."""
-        if self.device:
+    def connect(self, key):
+        """Start the sign-in: the platform's own site opens in the browser."""
+        ln = self.links[key]
+        if ln.device:
             return
-        self.connect_error = None
+        ln.error = None
         self.ui.push("goto", "settings")
 
         def work():
-            self.post("device", self.twitch.start_device_flow())
+            ln.post("device", ln.api.start_device_flow())
         threading.Thread(target=work, daemon=True).start()
 
-    def device_started(self, result):
+    def device_started(self, ln, result):
         d, err = result
         if not d:
-            self.connect_error = err
-            self.refresh()
+            ln.error = err
             return
-        self.device = d
-        self.device_cancel = cancel = threading.Event()
-        self.open_activation()
-        self.refresh()
+        ln.device = d
+        ln.device_cancel = cancel = threading.Event()
+        self.open_activation(ln.key)
 
         def work():
-            res = self.twitch.poll_device_flow(d, cancel)
+            try:
+                res = ln.api.poll_device_flow(d, cancel)
+            except Exception:
+                res = False, "refused"
             if not cancel.is_set():
-                self.post("device_done", res)
+                ln.post("device_done", res)
         threading.Thread(target=work, daemon=True).start()
 
-    def device_finished(self, result):
+    def device_finished(self, ln, result):
         ok, reason = result
-        self.device = None
-        self.connect_error = None if ok else reason
-        self.refresh()
+        ln.device = None
+        ln.error = None if ok else reason
         if ok:
-            self.on_twitch_connected()
+            self.on_connected(ln)
 
-    def open_activation(self):
-        if self.device:
-            webbrowser.open(self.device.get("verification_uri") or "https://www.twitch.tv/activate")
+    def open_activation(self, key):
+        d = self.links[key].device
+        if d:
+            webbrowser.open(d["verification_uri"])
 
-    def cancel_connect(self):
-        if self.device_cancel:
-            self.device_cancel.set()
-        self.device = None
-        self.connect_error = None
+    def cancel_connect(self, key):
+        ln = self.links[key]
+        if ln.device_cancel:
+            ln.device_cancel.set()
+        ln.device = ln.error = None
         self.refresh()
 
-    def disconnect(self):
-        self.twitch.disconnect()
-        self.category_status = {}
+    def disconnect(self, key):
+        ln = self.links[key]
+        ln.api.disconnect()
+        ln.status = {}
         self.apply_extras()
-        self.refresh()
-        self.toast.show("Twitch disconnected, sign-in cancelled", "info")
+        self.toast.show(f"{ln.api.NAME} disconnected, sign-in cancelled", "info")
 
-    def on_twitch_connected(self):
+    def on_connected(self, ln):
         """Signed in: bring the app back to the front and switch everything on."""
         self.show_window()
         self.art.forget_misses()
-        self.refresh()
-        self.refresh_current_category()
+        self.refresh_current_category(ln)
         self.apply_extras()
         if not self.settings["detection"]:
             self.set_detection(True, quiet=True)
         if not self.games and not self.scanning:
             self.scan()
         if self.monitor.current:
-            self.worker.request(self.monitor.current, profile=self.profiles.get(name_key(self.monitor.current)))
+            ln.worker.request(self.monitor.current, profile=self.profiles.get(name_key(self.monitor.current)))
         if not self.check_setup_done():
-            self.toast.show(f"Connected as {self.twitch.login}", "ok")
+            self.toast.show(f"{ln.api.NAME} connected as {ln.api.login}", "ok")
 
     def check_setup_done(self):
         self.refresh()
@@ -4008,7 +4528,7 @@ class App:
     # -- window / tray
     def tray_menu(self):
         on = self.settings["detection"]
-        return [("Open Twitch Game Changer", "open", False), ("Game detection", "toggle", on), None, ("Quit", "quit", False)]
+        return [(f"Open {APP_NAME}", "open", False), ("Game detection", "toggle", on), None, ("Quit", "quit", False)]
 
     def on_close(self):
         """The window was closed into the tray (the View already hid it)."""
@@ -4025,12 +4545,8 @@ class App:
     def quit(self):
         self.closing = True
         self.monitor.stop()
-        if self.chat:
-            self.chat.stop()
-        if self.viewer_watch:
-            self.viewer_watch.stop()
-        if self.follow_watch:
-            self.follow_watch.stop()
+        for ln in self.links.values():
+            ln.stop_tools()
         if self.tray_ok:
             self.tray.stop()
         self.ui.push("quit")
@@ -4044,20 +4560,25 @@ class App:
 C = {"bg": "#0b0b0d", "panel": "#121215", "panel2": "#17171b", "hover": "#1c1c21", "raised": "#24242b",
      "line": "#222227", "line2": "#2e2e35", "text": "#ededf0", "muted": "#a3a3ad", "dim": "#72727d",
      "faint": "#4b4b55", "live": "#43d394", "live_bg": "#11241b", "amber": "#e8ad3d", "red": "#ef6b6b",
-     "twitch_bg": "#241a38", "btn": "#ededf0", "btn_hi": "#ffffff", "initial": "#34343d"}
+     "twitch_bg": "#241a38", "kick_bg": "#16290f", "btn": "#ededf0", "btn_hi": "#ffffff", "initial": "#34343d"}
 S = 1.0          # UI scale from the screen's DPI
 ART_SIZES = (40, 168, 224)   # icon px, cover w, h (scaled in main)
 PLATFORM_ICON = {"Steam": "p_steam", "Epic Games": "p_epic", "GOG": "p_gog", "Battle.net": "p_battlenet",
                  "Riot Games": "p_riot", "EA": "p_ea", "EA/Origin": "p_ea", "Ubisoft": "p_ubisoft",
                  "Xbox": "p_xbox", "Other": "p_other"}
-ERRORS = {
-    "denied": ("You declined on Twitch", "Nothing was changed. Try again when you're ready."),
-    "expired": ("The code expired", "Codes last about 30 minutes. Get a new one to try again."),
-    "offline": ("Can't reach Twitch", "Check your internet connection, then try again."),
-    "twitch": ("Twitch had a problem", "Twitch didn't accept the request. Try again in a moment."),
+ERRORS = {   # {n}: Twitch or Kick
+    "denied": ("You declined on {n}", "Nothing was changed. Try again when you're ready."),
+    "expired": ("The sign-in expired", "It took too long. Start a new one to try again."),
+    "offline": ("Can't reach {n}", "Check your internet connection, then try again."),
+    "refused": ("{n} had a problem", "{n} didn't accept the request. Try again in a moment."),
     "wrong_token": ("That sign-in can't be used",
-                    "Twitch didn't grant the permission this app needs. Try again and click Authorize."),
+                    "{n} didn't grant the permission this app needs. Try again and approve everything it asks for."),
+    "busy": ("The sign-in couldn't start",
+             f"Another program is using port {Kick.PORT} on this PC. Close it, then try again."),
 }
+PLATFORMS = ("twitch", "kick")
+# Kick's logo on its own 8 x 9 grid (from Simple Icons, CC0)
+KICK_LOGO = ("###..###", "###.####", "########", "#######.", "######..", "#######.", "########", "###.####", "###..###")
 
 
 def px(v):
@@ -4145,6 +4666,21 @@ def glyph(cv, name, x, y, color, tags=(), s=16):
         line(6.5, 11, 9.5, 11), line(8, 9.5, 8, 12.5), line(15.5, 11, 15.6, 11), line(17.5, 10, 17.6, 10)
 
 
+def ico_png(path, size):
+    """The image in an .ico closest to `size`, as PNG bytes for Tk, or None."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read()
+        sizes = [struct.unpack("<B11xI", b[6 + 16 * i:22 + 16 * i]) for i in range(struct.unpack("<H", b[4:6])[0])]
+        n, at = min(((n, at) for n, at in sizes if n), key=lambda s: abs(s[0] - size))   # 256 px is stored as 0
+        rows = [b[at + 40 + y * n * 4:at + 40 + (y + 1) * n * 4] for y in range(n - 1, -1, -1)]
+        px_ = bytearray(b"".join(rows))
+        px_[0::4], px_[2::4] = px_[2::4], px_[0::4]   # BGRA -> RGBA
+        return png_bytes(n, n, bytes(px_))
+    except (OSError, struct.error, ValueError, TypeError):
+        return None
+
+
 class Icons:
     """PNG icons from icons.py at the scale closest to this screen."""
 
@@ -4154,6 +4690,16 @@ class Icons:
         self.cache = {}
 
     def __call__(self, name):
+        if name in ("kick", "kick_dark") and name not in self.cache:
+            u = max(1, round(px(16) / 9))
+            img = self.cache[name] = tk.PhotoImage(width=8 * u, height=9 * u)
+            for y, row in enumerate(KICK_LOGO):
+                for x, c in enumerate(row):
+                    if c == "#":
+                        img.put("#53fc18" if name == "kick" else C["bg"], to=(x * u, y * u, (x + 1) * u, (y + 1) * u))
+        if name == "logo_app" and name not in self.cache:
+            png = ico_png(resource_path(ICON_FILE), px(24))
+            self.cache[name] = tk.PhotoImage(data=base64.b64encode(png).decode()) if png else None
         if name not in self.cache:
             try:
                 self.cache[name] = tk.PhotoImage(data=self.src.pop(name), format="png")
@@ -4322,7 +4868,7 @@ class Board(tk.Canvas):
 
     BTN = {"primary": ("btn", "btn_hi", "bg", None), "secondary": ("panel2", "hover", "text", "line2"),
            "ghost": (None, "hover", "muted", None), "danger": ("panel2", "hover", "red", "#3a2326"),
-           "twitch": ("#9147ff", "#a970ff", "btn_hi", None)}
+           "twitch": ("#9147ff", "#a970ff", "btn_hi", None), "kick": ("#53fc18", "#86fd5d", "bg", None)}
 
     def button(self, x, y, label, cmd, kind="secondary", icon=None, h=36, anchor="nw", disabled=False, under=None):
         """Draws a button, returns its width. anchor "ne" puts its right edge at x."""
@@ -4565,8 +5111,8 @@ class View:
         self.chat_msgs = collections.deque(maxlen=300)   # what the chat views are built from
         self.chat_box = self.chat_side = None             # the Live tab's box, and the sidebar
         self.emote_imgs = {}                              # emote / badge url -> PhotoImage (None: no image)
-        self.tc_item = None
-        self.cd_item = None
+        self.tc_item = self.up_item = None
+        self.cd_items = {}
         root.configure(bg=C["bg"])
 
         self.header = Board(root, self)
@@ -4650,7 +5196,7 @@ class View:
         elif kind == "chat_msg":
             self.add_chat(d)
         elif kind == "chat_clear":
-            self.chat_remove("u" + d if d else None)
+            self.chat_remove(f"u{d[0]}:{d[1].lower()}" if d[1] else "p" + d[0])
         elif kind == "chat_delete":
             if d:
                 self.chat_remove("m" + d)
@@ -4696,8 +5242,11 @@ class View:
                 pg = self.pages["live"]
                 if self.tc_item and self.page == "live":
                     pg.itemconfigure(self.tc_item, text=self.timecode())
-                if self.cd_item and self.page == "settings":
-                    self.pages["settings"].itemconfigure(self.cd_item, text=self.countdown())
+                since = self.live_streams()[1]
+                if self.up_item and since and self.page == "live":
+                    pg.itemconfigure(self.up_item, text=self.timecode(since))
+                for key, item in self.cd_items.items() if self.page == "settings" else ():
+                    self.pages["settings"].itemconfigure(item, text=self.countdown(key))
             self.root.after(1000, self._tick)
         except tk.TclError:
             pass
@@ -4758,9 +5307,9 @@ class View:
         b = self.pages[name]
         b.begin()
         if name == "live":
-            self.tc_item = None
+            self.tc_item = self.up_item = None
         if name == "settings":
-            self.cd_item = None
+            self.cd_items = {}
         h = getattr(self, "draw_" + name)(b, b.winfo_width())
         b.end(h)
 
@@ -4826,8 +5375,11 @@ class View:
         hb.begin()
         hb.create_line(0, px(55), W, px(55), fill=C["line"])
         on, cur = S["settings"]["detection"], S["current"]
-        hb.dot(px(32), px(28), C["live"] if cur else (C["dim"] if on else C["faint"]))
-        hb.text(px(46), px(28), "Game Changer", "brand", anchor="w")
+        logo = self.icons("logo_app")
+        if logo:
+            hb.create_image(px(40), px(28), image=logo)
+        hb.text(px(60), px(28), APP_NAME, "brand", anchor="w")
+        hb.dot(px(60) + F["brand"].measure(APP_NAME) + px(14), px(28), C["live"] if cur else (C["dim"] if on else C["faint"]))
         x = px(206)
         tabs = {}
         names = (("live", "Live"), ("games", "Games")) + ((("chat", "Chat"),) if self.chat_tab else ()) + (
@@ -4863,7 +5415,7 @@ class View:
                                     tags=(xt, "tab"))
                 glyph(hb, "x", tx + tw - px(18), px(28), C["dim"], tags=(xt, "tab"), s=px(14))
                 hb.hot(xt, self.close_chat_tab)
-            if name == "settings" and (not S["twitch"]["connected"] or S["update"]):
+            if name == "settings" and (not self.linked() or S["update"]):
                 hb.dot(tx + tw - px(8), px(22), C["amber"], r=3, tags=(t, "tab"))
             hb.hot(t, lambda n=name: self.go(n))
         sx = W - px(32) - px(36)
@@ -4878,22 +5430,31 @@ class View:
         cur = self.S["current"]
         return next((g for g in self.S["games"] if g["name"] == cur), None) if cur else None
 
-    def timecode(self):
-        since = self.S.get("on_air_since")
+    def timecode(self, since=None):
+        since = since or self.S.get("on_air_since")
         if not since:
             return ""
         s = max(0, int(time.time() - since))
         return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
 
+    def linked(self):
+        """The connected platforms' state."""
+        return [self.S[k] for k in PLATFORMS if self.S[k]["connected"]]
+
+    def live_streams(self):
+        """([(platform name, viewers)] that are live, since when)."""
+        live = [(p["name"], p["stream"]) for p in self.linked() if (p["stream"] or {}).get("live")]
+        return [(n, st["viewers"]) for n, st in live], min((st["since"] for _, st in live if st["since"]), default=0)
+
     def draw_live(self, b, W):
         S = self.S
         x1, x2, y = px(40), W - px(40), px(28)
         st = S["setup"]
-        if not (st["twitch"] and st["games"] and st["detection"]):
+        if not (st["account"] and st["games"] and st["detection"]):
             y = self.draw_setup(b, x1, y, x2) + px(16)
         y = self.draw_onair(b, x1, y, x2) + px(16)
 
-        chat_on, tw_on = S["settings"].get("chat"), S["twitch"]["connected"]
+        chat_on, tw_on = S["settings"].get("chat"), bool(self.linked())
         rx = x2 - px(400)
         lx2 = rx - px(16)
         if S["settings"].get("activity"):    # chat and activity side by side, the switches below
@@ -4951,12 +5512,12 @@ class View:
         """Your chat on the Live tab. Clicking it opens the full chat as a sidebar."""
         b.panel(x1, y1, x2, y2)
         t = b.tag()
-        b.text(x1 + px(20), y1 + px(28), "Chat" if chat_on else "Twitch chat", "b", anchor="w", tags=(t,))
+        b.text(x1 + px(20), y1 + px(28), "Chat", "b", anchor="w", tags=(t,))
         if not chat_on or not tw_on:
             msg = "Read your chat right here, with 7TV and BetterTTV emotes and badges"
             b.text(x1 + px(20), y1 + px(60), msg, "t", fill=C["dim"], anchor="w")
             if not tw_on:
-                b.button(x1 + px(20), y1 + px(88), "Connect Twitch", lambda: self.go("settings"), "secondary", h=32,
+                b.button(x1 + px(20), y1 + px(88), "Connect an account", lambda: self.go("settings"), "secondary", h=32,
                          under=C["panel"])
             else:
                 b.button(x1 + px(20), y1 + px(88), "Turn on chat", lambda: self._toggle("chat", True), "primary", h=32,
@@ -4972,7 +5533,9 @@ class View:
         b.widget(self.chat_preview(), x1 + px(1), y1 + px(57), x2 - x1 - px(2), y2 - y1 - px(64))
 
     KIND = {"follow": ("Follow", "#7ab8ff"), "sub": ("Sub", "#9b7bff"), "gift": ("Gift", "#e879a9"), "raid": ("Raid", "#e8ad3d"),
-            "cheer": ("Cheer", "#43d394"), "note": ("Note", "#a3a3ad")}
+            "cheer": ("Cheer", "#43d394"), "first": ("New", "#5fd3e0"), "note": ("Note", "#a3a3ad")}
+
+    MARK = {"twitch": "twitch_btn", "kick": "kick"}    # which platform a line came from, when both are connected
 
     def draw_events(self, b, x1, y, x2, y2):
         S = self.S
@@ -4981,15 +5544,15 @@ class View:
         b.text(x1 + px(20), y + px(28), "Stream activity", "b", anchor="w")
         yy = y + px(76)
         if ask:   # signed in before followers were part of the app: one more approval on twitch.tv
-            b.button(x2 - px(12), y + px(12), "Allow", self.api.connect, "twitch", h=32, anchor="ne", under=C["panel"])
+            b.button(x2 - px(12), y + px(12), "Allow", lambda: self.api.connect("twitch"), "twitch", h=32, anchor="ne", under=C["panel"])
             b.text(x1 + px(20), y + px(64), fit_text("New followers need one more Twitch permission", F["s"],
                                                       x2 - x1 - px(40)), "s", fill=C["amber"], anchor="w")
             yy += px(28)
         b.create_line(x1 + 1, yy - px(24), x2 - 1, yy - px(24), fill=C["line"])
         evs = S["events"][:max(0, (y2 - yy) // px(36))]
         if not evs:
-            msg = ("Connect Twitch in Settings to see followers, subs, raids and cheers" if not S["twitch"]["connected"]
-                   else "New followers, subs, gifted subs, raids and cheers show up here as they happen")
+            msg = ("Connect Twitch or Kick in Settings to see followers, subs, raids and cheers" if not self.linked()
+                   else "New followers, subs, gifted subs, raids, cheers and first-time chatters show up here as they happen")
             b.text(x1 + px(20), yy - px(8), msg, "t", fill=C["dim"], anchor="nw", width=x2 - x1 - px(40))
             return y2
         for e in evs:
@@ -5000,6 +5563,10 @@ class View:
                   outline=mix(C["panel"], col, .18))
             b.text(x1 + px(80) + w / 2, yy, label, "xs", fill=col, anchor="center")
             text = e["text"] + (f"  ·  {e['msg']}" if e.get("msg") else "")
+            mark = self.icons(self.MARK[e["platform"]]) if len(self.linked()) > 1 else None
+            if mark:
+                b.create_image(x1 + px(80) + w + px(18), yy, image=mark)
+                w += px(24)
             b.text(x1 + px(80) + w + px(12), yy, fit_text(text, F["t"], x2 - x1 - w - px(116)), "t", anchor="w")
             yy += px(36)
         return y2
@@ -5028,8 +5595,8 @@ class View:
                width=px(220))
         n = len(S["games"])
         steps = [
-            (st["twitch"], "Connect Twitch", f"Signed in as {S['twitch']['login']}" if st["twitch"]
-             else "Approve once on twitch.tv", "Connect", self.api.connect),
+            (st["account"], "Connect an account", "Signed in as " + ", ".join(p["login"] for p in self.linked())
+             if st["account"] else "Twitch, Kick or both", "Connect", lambda: self.go("settings")),
             (st["games"], "Find your games", f"{n} game{'' if n == 1 else 's'} found" if n
              else ("Scanning…" if S["scanning"] else "Scan this PC"), None if S["scanning"] else "Scan", self.api.scan),
             (st["detection"], "Turn on detection", "Watching for games" if st["detection"]
@@ -5058,7 +5625,8 @@ class View:
     def draw_onair(self, b, x1, y, x2):
         S = self.S
         on, g = S["settings"]["detection"], self.live_game()
-        h = px(272)
+        rows = self.linked() or [S["twitch"]]       # a category line for each platform you're signed in to
+        h = px(272) + px(48) * (len(rows) - 1)
         cover = self.art_img("cover", g["key"]) if g else None
         if cover:
             # the panel is lit by the cover's own colour, fading out to the right
@@ -5092,19 +5660,26 @@ class View:
         tx = px1 + cw + px(32)
         tw = x2 - px(24) - tx
         ty = y + px(40)
-        if S["settings"].get("viewers") and S["twitch"]["connected"]:
-            st = S.get("stream")
-            if st is None:
-                b.text(x2 - px(24), ty, "Checking viewers…", "s", fill=C["dim"], anchor="e")
-            elif st["live"]:
-                n = st["viewers"]
-                label = f"{n:,} viewer{'' if n == 1 else 's'}"
+        if S["settings"].get("viewers") and self.linked():
+            live, since = self.live_streams()
+            names = " and ".join(p["name"] for p in self.linked())
+            if live:
+                n = live[0][1]
+                label = (f"{n:,} viewer{'' if n == 1 else 's'}" if len(live) == 1
+                         else "  ".join(f"{name} {v:,}" for name, v in live))
                 b.text(x2 - px(24), ty, label, "mono", fill=C["text"], anchor="e")
                 lx = x2 - px(24) - F["mono"].measure(label) - px(12)
-                b.text(lx, ty, "Live on Twitch", "sb", fill=C["red"], anchor="e")
-                b.dot(lx - F["sb"].measure("Live on Twitch") - px(10), ty, C["red"])
+                if since:
+                    up = self.timecode(since)
+                    self.up_item = b.text(lx, ty, up, "mono", fill=C["muted"], anchor="e")
+                    lx -= F["mono"].measure(up) + px(12)
+                txt = f"Live on {live[0][0]}" if len(live) == 1 else "Live"
+                b.text(lx, ty, txt, "sb", fill=C["red"], anchor="e")
+                b.dot(lx - F["sb"].measure(txt) - px(10), ty, C["red"])
+            elif any(p["stream"] is None for p in self.linked()):
+                b.text(x2 - px(24), ty, "Checking viewers…", "s", fill=C["dim"], anchor="e")
             else:
-                b.text(x2 - px(24), ty, "Offline on Twitch", "s", fill=C["dim"], anchor="e")
+                b.text(x2 - px(24), ty, f"Offline on {names}", "s", fill=C["dim"], anchor="e")
         if not on:
             b.dot(tx + px(4), ty, C["faint"])
             b.text(tx + px(18), ty, "Detection is off", "sb", fill=C["dim"], anchor="w")
@@ -5135,31 +5710,9 @@ class View:
         ly = y + px(152)
         b.create_line(tx, ly, x2 - px(24), ly, fill=mix(C["line"], C["line2"], .5))
         cy = ly + px(42)
-        rrect(b, tx, cy - px(18), tx + px(36), cy + px(18), px(8), fill=C["twitch_bg"], outline=C["twitch_bg"])
-        ti = self.icons("twitch_btn") or self.icons("twitch")
-        if ti:
-            b.create_image(tx + px(18), cy, image=ti)
-        c, tw_ = S["category"], S["twitch"]
-        b.text(tx + px(52), cy - px(9), "Twitch category", "xs", fill=C["dim"], anchor="w")
-        b.text(tx + px(52), cy + px(10), (c.get("name") or "Unknown") if tw_["connected"] else "Not connected", "b",
-               anchor="w")
-        if not tw_["connected"]:
-            txt, col = "Connect Twitch in Settings", C["amber"]
-        elif S["live_wait"]:
-            txt = "Waiting for you to go live" if S["live_wait"] == "offline" else "Can't check if you're live, retrying"
-            col = C["amber"]
-        elif c.get("busy"):
-            txt, col = "Updating…", C["muted"]
-        elif c.get("error"):
-            txt, col = c["error"], C["red"]
-        elif c.get("kept"):
-            txt, col = "You picked this on Twitch, so it stays", C["dim"]
-        else:
-            txt, col = (f"Synced {c['ago']}" if c.get("ago") else "Changes when a game starts"), C["dim"]
-        t = b.tag()
-        b.text(x2 - px(24), cy, txt, "s", fill=col, anchor="e", tags=(t,))
-        if not tw_["connected"]:
-            b.hot(t, lambda: self.go("settings"))
+        for i, p in enumerate(rows):
+            cy = ly + px(42) + px(48) * i
+            self.draw_category(b, p, tx, x2, cy)
         if g and g.get("profile"):
             prof = g["profile"]
             yy, xx = cy + px(42), tx
@@ -5177,6 +5730,35 @@ class View:
                 b.text(xx + w / 2, yy, tag, "xs", fill=C["muted"], anchor="center")
                 xx += w + px(6)
         return y + h
+
+    def draw_category(self, b, p, tx, x2, cy):
+        """One platform's current category, and whether it's in step with your game."""
+        key = p["name"].lower()
+        rrect(b, tx, cy - px(18), tx + px(36), cy + px(18), px(8), fill=C[key + "_bg"], outline=C[key + "_bg"])
+        ti = self.icons(self.MARK[key])
+        if ti:
+            b.create_image(tx + px(18), cy, image=ti)
+        c = p["category"]
+        b.text(tx + px(52), cy - px(9), f"{p['name']} category", "xs", fill=C["dim"], anchor="w")
+        b.text(tx + px(52), cy + px(10), (c.get("name") or "Unknown") if p["connected"] else "Not connected", "b",
+               anchor="w")
+        if not p["connected"]:
+            txt, col = "Connect Twitch or Kick in Settings", C["amber"]
+        elif p["live_wait"]:
+            txt = "Waiting for you to go live" if p["live_wait"] == "offline" else "Can't check if you're live, retrying"
+            col = C["amber"]
+        elif c.get("busy"):
+            txt, col = "Updating…", C["muted"]
+        elif c.get("error"):
+            txt, col = c["error"], C["red"]
+        elif c.get("kept"):
+            txt, col = f"You picked this on {p['name']}, so it stays", C["dim"]
+        else:
+            txt, col = (f"Synced {c['ago']}" if c.get("ago") else "Changes when a game starts"), C["dim"]
+        t = b.tag()
+        b.text(x2 - px(24), cy, txt, "s", fill=col, anchor="e", tags=(t,))
+        if not p["connected"]:
+            b.hot(t, lambda: self.go("settings"))
 
     def _flash(self):
         """A game was detected: the On-air panel's edge lights up green, then fades back."""
@@ -5576,7 +6158,7 @@ class View:
         b.text(x1, y, "Game profile", "b")
         y += px(24)
         y = self.wrap(b, x1, y, x2, "Set together with the category when you launch this game. Empty fields are left "
-                                    "as they are on Twitch") + px(16)
+                                    "as they are") + px(16)
         b.text(x1, y, "Stream title", "sb", fill=C["muted"])
         n = len(self.e_title.get().strip())
         self.count_item = b.text(x2, y, f"{n}/140", "monos", fill=C["red"] if n > 140 else C["dim"], anchor="ne")
@@ -5636,7 +6218,7 @@ class View:
                fill=C["text"] if self.add_folder else C["dim"], anchor="w")
         b.button(x2, y + px(2), "Browse", self._browse, icon="folder", anchor="ne", under=C["panel"])
         y += px(60)
-        b.text(x1, y, "Game name, as it appears on Twitch", "sb", fill=C["muted"])
+        b.text(x1, y, "Game name, as it appears on Twitch or Kick", "sb", fill=C["muted"])
         self.field_box(b, x1, y + px(22), x2, self.e_name)
         y += px(72)
         if self.errors.get("add"):
@@ -5662,12 +6244,12 @@ class View:
             self.close_side()
 
     # ------------------------------------------------------------ settings
-    def countdown(self):
-        dev = self.S["twitch"]["device"]
+    def countdown(self, key):
+        dev = self.S[key]["device"]
         if not dev:
             return ""
         left = int(dev["expires_at"] - time.time())
-        return f"Expires in {left // 60}:{left % 60:02d}" if left > 0 else "Code expired"
+        return f"Expires in {left // 60}:{left % 60:02d}" if left > 0 else "Expired"
 
     def draw_settings(self, b, W):
         S = self.S
@@ -5677,14 +6259,15 @@ class View:
         y = px(28)
         b.text(x1, y, "Settings", "h1")
         y += px(76)
-        b.text(x1, y, "Twitch", "sb", fill=C["dim"])
-        y = self.draw_account(b, x1, y + px(24), x2) + px(32)
+        for key in PLATFORMS:
+            b.text(x1, y, S[key]["name"], "sb", fill=C["dim"])
+            y = self.draw_account(b, x1, y + px(24), x2, key) + px(32)
         b.text(x1, y, "Behaviour", "sb", fill=C["dim"])
         y += px(24)
         rows = (("back_to_chatting", "Switch to Just Chatting when I close a game",
                  "Off keeps the last game's category until you start another one"),
                 ("live_only", "Only switch while I'm live",
-                 "Nothing changes on Twitch until you go live. Checked about once a minute"),
+                 "Nothing changes on your channel until you go live. Checked about once a minute"),
                 ("notifications", "Show a notification when a game is detected",
                  "Silent Windows notification when the window isn't in front"))
         b.panel(x1, y, x2, y + px(64) * 3)
@@ -5696,9 +6279,9 @@ class View:
         y = max(y + px(32), hint) + px(32)
         b.text(x1, y, "Stream tools", "sb", fill=C["dim"])
         y += px(24)
-        rows = (("chat", "Twitch chat", "Your chat on the Live tab, with badges and 7TV and BetterTTV emotes"),
-                ("activity", "Activity feed", "New followers, subs, gifted subs, raids and cheers on the Live tab"),
-                ("viewers", "Viewer count", "On the Live tab while you're live, checked once a minute"))
+        rows = (("chat", "Chat", "Your chat on the Live tab, with badges and 7TV and BetterTTV emotes"),
+                ("activity", "Activity feed", "New followers, subs, gifts, raids, cheers and first-time chatters to greet"),
+                ("viewers", "Viewer count and uptime", "On the Live tab while you're live, checked every 10 seconds"))
         if S["settings"].get("chat"):
             rows = rows[:1] + (("chat_anim", "Animated emotes", "Play GIF emotes in chat. Off shows them still and "
                                                              "uses a little less memory"),) + rows[1:]
@@ -5706,20 +6289,21 @@ class View:
         self.toggle_rows(b, x1, y, x2, rows, first_line=False)
         y += px(64) * len(rows) + px(12)
         note = "Each one is only loaded while it's on, so off costs no memory or CPU"
-        if not S["twitch"]["connected"]:
-            note += ". They need Twitch connected"
+        if not self.linked():
+            note += ". They need Twitch or Kick connected"
         y = self.wrap(b, x1, y, x2, note) + px(32)
         b.text(x1, y, "Updates", "sb", fill=C["dim"])
         y = self.draw_updates(b, x1, y + px(24), x2)
         return y + px(40)
 
-    def draw_account(self, b, x1, y, x2):
-        S, tw = self.S, self.S["twitch"]
+    def draw_account(self, b, x1, y, x2, key):
+        tw = self.S[key]
+        N, kick = tw["name"], key == "kick"
         top = y
         item = b.panel(x1, y, x2, y + px(100))
         lx, ly = x1 + px(24), y + px(24)
-        rrect(b, lx, ly, lx + px(44), ly + px(44), px(10), fill=C["twitch_bg"], outline=C["twitch_bg"])
-        ti = self.icons("twitch_btn") or self.icons("twitch")
+        rrect(b, lx, ly, lx + px(44), ly + px(44), px(10), fill=C[key + "_bg"], outline=C[key + "_bg"])
+        ti = self.icons(self.MARK[key])
         if ti:
             b.create_image(lx + px(22), ly + px(22), image=ti)
         tx, tr = lx + px(64), x2 - px(24)
@@ -5735,54 +6319,62 @@ class View:
         if tw["device"]:
             code = tw["device"]["code"]
             code = " ".join(code[i:i + 4] for i in range(0, len(code), 4)) if len(code) > 4 else code
-            b.text(tx, y, "Approve on Twitch", "h2")
-            y = self.wrap(b, tx, y + px(26), tr, "Twitch opened in your browser with the code filled in. Check that it "
-                                                "matches, then click Activate and Authorize") + px(16)
-            rrect(b, tx, y, tr, y + px(72), px(12), fill=C["bg"], outline=C["line2"])
-            b.text(tx + px(20), y + px(36), code, "code", anchor="w")
-            b.button(tr - px(16), y + px(18), "Copy", self._copy_code, icon="copy", anchor="ne", under=C["bg"])
-            y += px(88)
+            b.text(tx, y, f"Approve on {N}", "h2")
+            y = self.wrap(b, tx, y + px(26), tr, "Kick opened in your browser. Allow access there, and this app connects "
+                          "by itself" if kick else "Twitch opened in your browser with the code filled in. Check that it "
+                          "matches, then click Activate and Authorize") + px(16)
+            if not kick:
+                rrect(b, tx, y, tr, y + px(72), px(12), fill=C["bg"], outline=C["line2"])
+                b.text(tx + px(20), y + px(36), code, "code", anchor="w")
+                b.button(tr - px(16), y + px(18), "Copy", lambda: self._copy(tw["device"]["code"], "Code copied"),
+                         icon="copy", anchor="ne", under=C["bg"])
+                y += px(88)
             b.text(tx, y + px(8), "Waiting for your approval", "s", fill=C["muted"], anchor="w")
-            self.cd_item = b.text(tx + F["s"].measure("Waiting for your approval") + px(12), y + px(8), self.countdown(),
+            self.cd_items[key] = b.text(tx + F["s"].measure("Waiting for your approval") + px(12), y + px(8), self.countdown(key),
                                   "monos", fill=C["dim"], anchor="w")
             y += px(32)
-            w = b.button(tx, y, "Open Twitch again", self.api.open_activation, "twitch", icon="external", under=U)
-            b.button(tx + w + px(8), y, "Cancel", self.api.cancel_connect, "ghost", under=U)
+            w = b.button(tx, y, f"Open {N} again", lambda: self.api.open_activation(key), key,
+                         icon="kick_dark" if kick else "external", under=U)
+            b.button(tx + w + px(8), y, "Cancel", lambda: self.api.cancel_connect(key), "ghost", under=U)
             y += px(36)
         elif tw["error"]:
-            t, s = ERRORS.get(tw["error"], ERRORS["twitch"])
-            b.text(tx, y, t, "h2")
-            y = self.wrap(b, tx, y + px(26), tr, s) + px(12)
-            y = bullet("shield", "Nothing was saved. Your Twitch account wasn't changed", y) + px(10)
-            w = b.button(tx, y, "Try again", self.api.connect, "twitch", under=U)
-            b.button(tx + w + px(8), y, "Back", self.api.cancel_connect, "ghost", under=U)
+            t, s = ERRORS.get(tw["error"], ERRORS["refused"])
+            b.text(tx, y, t.format(n=N), "h2")
+            y = self.wrap(b, tx, y + px(26), tr, s.format(n=N)) + px(12)
+            y = bullet("shield", f"Your {N} account wasn't changed", y) + px(10)
+            w = b.button(tx, y, "Try again", lambda: self.api.connect(key), key, under=U)
+            b.button(tx + w + px(8), y, "Back", lambda: self.api.cancel_connect(key), "ghost", under=U)
             y += px(36)
         elif tw["connected"]:
             b.text(tx, y, f"Connected as {tw['login'] or 'your channel'}", "h2")
             y = self.wrap(b, tx, y + px(26), tr, "Your category follows the game you're playing while game detection is "
                                                 "on") + px(20)
             colw = (tr - tx) / 3
-            for i, (k, v) in enumerate((("Current category", S["category"].get("name") or "Checking…"),
-                                        ("Permission", "Broadcast, followers" if tw.get("followers_ok") else "Manage broadcast"),
+            for i, (k, v) in enumerate((("Current category", tw["category"].get("name") or "Checking…"),
+                                        ("Permission", "Update channel" if kick else
+                                         "Broadcast, followers" if tw.get("followers_ok") else "Manage broadcast"),
                                         ("Last checked", tw["checked"]))):
                 b.text(tx + colw * i, y, k, "xs", fill=C["dim"])
                 b.text(tx + colw * i, y + px(18), fit_text(v, F["b"], colw - px(12)), "b")
             y += px(56)
-            y = bullet("lock", "Stored encrypted on this PC. Disconnecting also cancels the sign-in on Twitch's side",
+            y = bullet("lock", f"Stored encrypted on this PC. Disconnecting also cancels the sign-in on {N}'s side",
                        y) + px(12)
-            w = b.button(tx, y, "Open my channel", self.api.channel, icon="external", under=U)
-            b.button(tx + w + px(8), y, "Disconnect", self.api.disconnect, "danger", icon="logout", under=U)
+            w = b.button(tx, y, "Open my channel", lambda: self.api.channel(key), icon="external", under=U)
+            b.button(tx + w + px(8), y, "Disconnect", lambda: self.api.disconnect(key), "danger", icon="logout", under=U)
             y += px(36)
         else:
-            b.text(tx, y, "Connect your Twitch account", "h2")
-            y = self.wrap(b, tx, y + px(26), tr, "You approve it on twitch.tv. This app never sees your password") + px(14)
-            y = bullet("shield", "One permission only: “Manage your broadcast”, for your category, title and tags", y)
-            y = bullet("lock", "Your sign-in is encrypted for your Windows account and never leaves this PC", y)
+            b.text(tx, y, f"Connect your {N} account", "h2")
+            y = self.wrap(b, tx, y + px(26), tr, f"You approve it on {key}.{'com' if kick else 'tv'}. This app never sees your password") + px(14)
+            y = bullet("shield", "It can read your profile and channel, and change your category, title and tags" if kick else
+                       "One permission only: “Manage your broadcast”, for your category, title and tags", y)
+            y = bullet("lock", "Your sign-in is encrypted on this PC. Our sign-in server passes it to Kick and never stores it"
+                       if kick else "Your sign-in is encrypted for your Windows account and never leaves this PC", y)
             if tw["lost_login"]:
                 y = self.wrap(b, tx, y, tr, "Your previous sign-in expired or came from an older version, connect again",
                               C["amber"]) + px(6)
             y += px(10)
-            w = b.button(tx, y, "Connect with Twitch", self._connect, "twitch", icon="twitch_btn", under=U)
+            w = b.button(tx, y, f"Connect with {N}", lambda: self._connect(key), key,
+                         icon="kick_dark" if kick else "twitch_btn", under=U)
             b.text(tx + w + px(16), y + px(18), "You can disconnect any time", "s", fill=C["dim"], anchor="w")
             y += px(36)
         bottom = max(y + px(24), top + px(100))
@@ -5791,16 +6383,14 @@ class View:
         b.tag_lower(p)
         return bottom
 
-    def _connect(self):
-        self.api.connect()
-        self.toast({"text": "Opening Twitch…", "kind": "info", "ms": 1600})
+    def _connect(self, key):
+        self.api.connect(key)
+        self.toast({"text": f"Opening {self.S[key]['name']}…", "kind": "info", "ms": 1600})
 
-    def _copy_code(self):
-        dev = self.S["twitch"]["device"]
-        if dev:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(dev["code"])
-            self.toast({"text": "Code copied", "kind": "ok", "ms": 1800})
+    def _copy(self, text, done):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.toast({"text": done, "kind": "ok", "ms": 1800})
 
     def draw_updates(self, b, x1, y, x2):
         S, u, us = self.S, self.S["update"], self.S["update_state"] or {}
@@ -5811,7 +6401,7 @@ class View:
         if u:
             y += px(24)
             b.text(tx, y, f"Version {u.get('version')} is ready", "h2")
-            y = self.wrap(b, tx, y + px(26), tr, f"You have {S['version']}. Your games, settings and Twitch sign-in are "
+            y = self.wrap(b, tx, y + px(26), tr, f"You have {S['version']}. Your games, settings and sign-ins are "
                                                 "kept") + px(12)
             notes = (u.get("notes") or "No release notes.").strip()
             lines = notes.splitlines()[:12]
@@ -5836,8 +6426,8 @@ class View:
             y += px(40) + px(24)
         else:
             cy = y + px(40)
-            b.text(tx, cy - px(10), "Twitch Game Changer", "b", anchor="w")
-            b.text(tx + F["b"].measure("Twitch Game Changer") + px(8), cy - px(10), S["version"], "monos", fill=C["dim"],
+            b.text(tx, cy - px(10), APP_NAME, "b", anchor="w")
+            b.text(tx + F["b"].measure(APP_NAME) + px(8), cy - px(10), S["version"], "monos", fill=C["dim"],
                    anchor="w")
             b.text(tx, cy + px(10), "Updates are checked automatically and the installer's checksum is verified", "s",
                    fill=C["dim"], anchor="w")
@@ -5854,15 +6444,15 @@ class View:
     PREVIEW_LINES, SIDE_LINES = 80, 300
 
     def chat_status(self):
-        S = self.S
-        login, state = S["twitch"]["login"], S.get("chat_state")
-        if not S["twitch"]["connected"]:
-            return "Connect Twitch in Settings to read your chat", C["amber"]
-        if state == "connected":
-            return f"#{login}", C["dim"]
-        if state == "offline":
-            return "Lost the connection, reconnecting…", C["amber"]
-        return f"Connecting to #{login}…", C["dim"]
+        on = self.linked()
+        if not on:
+            return "Connect Twitch or Kick in Settings to read your chat", C["amber"]
+        out = []
+        for p in on:
+            who = f"{p['name']}: {p['login']}" if len(on) > 1 else p["login"]
+            out.append(who if p["chat_state"] == "connected" else f"{who} (reconnecting…)" if p["chat_state"] == "offline"
+                       else f"{who} (connecting…)")
+        return "   ".join(out), C["amber"] if any(p["chat_state"] == "offline" for p in on) else C["dim"]
 
     def chat_text(self, master, bg, padx):
         txt = tk.Text(master, bg=bg, fg=C["text"], font=F["t"], wrap="word", relief="flat", bd=0,
@@ -5933,8 +6523,11 @@ class View:
     def emote(self, url):
         img = self.emote_imgs.get(url)
         if img is None and url not in self.emote_imgs:
-            chat = self.app.chat
-            data = chat.emotes.data.get(url) if chat and chat.emotes else None
+            data, known = None, False
+            for ln in self.app.links.values():
+                chat = ln.chat
+                if chat and chat.emotes and url in chat.emotes.data:
+                    data, known = chat.emotes.data[url] or data, True
             try:
                 if isinstance(data, dict):        # animated: frames decoded on the chat thread
                     fr = data["frames"]
@@ -5949,7 +6542,8 @@ class View:
                     img = tk.PhotoImage(data=base64.b64encode(data).decode())
             except tk.TclError:
                 img = None
-            self.emote_imgs[url] = img
+            if img is not None or known:
+                self.emote_imgs[url] = img   # still downloading: not remembered as "no image", so it shows next time
         return img
 
     def _anim_tick(self):
@@ -5993,6 +6587,9 @@ class View:
             t.insert("end", "  " + m["event"] + "\n", ("event",))
         text = "".join(p[1] if p[0] == "t" else p[2] for p in m["parts"]).strip()
         if text:
+            mark = self.icons(self.MARK[m["platform"]]) if len(self.linked()) > 1 else None
+            if mark:
+                t.image_create("end", image=mark, padx=px(3), align="center")
             for url in m.get("badges") or ():
                 img = self.emote(url)
                 if img:
@@ -6008,7 +6605,7 @@ class View:
                 else:
                     t.insert("end", p[1] if p[0] == "t" else p[2])
             t.insert("end", "\n")
-        for tag in ("m" + (m.get("id") or ""), "u" + (m.get("login") or "")):
+        for tag in self.chat_tags(m):
             t.tag_add(tag, start, "end-1c")
         lines = int(t.index("end-1c").split(".")[0])
         if lines > cap + 40:                    # keep the newest lines only: chat never grows without limit
@@ -6017,12 +6614,13 @@ class View:
         if at_end:
             t.see("end")
 
+    @staticmethod
+    def chat_tags(m):
+        return ("m" + (m.get("id") or ""), f"u{m['platform']}:{(m.get('login') or '').lower()}", "p" + m["platform"])
+
     def chat_remove(self, tag):
-        """A moderator deleted a message or cleared a user (tag None: the whole chat)."""
-        if tag is None:
-            return self.clear_chat()
-        key, val = ("id", tag[1:]) if tag[0] == "m" else ("login", tag[1:])
-        keep = [m for m in self.chat_msgs if m.get(key) != val]
+        """A moderator deleted a message, cleared a user or cleared one platform's whole chat."""
+        keep = [m for m in self.chat_msgs if tag not in self.chat_tags(m)]
         self.chat_msgs.clear()
         self.chat_msgs.extend(keep)
         for t, _ in self.chat_views():
@@ -6092,7 +6690,7 @@ def main():
     ART_SIZES = (px(40), px(168), px(224))
     setup_fonts(root)
     root.title(APP_NAME)
-    ico = resource_path("icon.ico")
+    ico = resource_path(ICON_FILE)
     if ico:
         try:
             root.iconbitmap(ico)

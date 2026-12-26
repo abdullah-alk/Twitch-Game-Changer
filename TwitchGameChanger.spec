@@ -9,7 +9,10 @@ import re
 
 # Version comes from the app itself - one place to change it.
 with open('TwitchGameChanger.py', encoding='utf-8') as f:
-    APP_VERSION = re.search(r'^APP_VERSION = "([^"]+)"', f.read(), re.M).group(1)
+    src = f.read()
+APP_VERSION = re.search(r'^APP_VERSION = "([^"]+)"', src, re.M).group(1)
+if not (re.search(r'^KICK_CLIENT_ID = "\w', src, re.M) and re.search(r'^KICK_RELAY = "https://', src, re.M)):
+    raise SystemExit('Set KICK_CLIENT_ID and KICK_RELAY in TwitchGameChanger.py first (see relay/worker.mjs)')
 v = tuple(int(x) for x in (APP_VERSION.split('.') + ['0', '0', '0'])[:4])
 
 import sys
@@ -23,12 +26,12 @@ if sys.platform == 'win32':
         kids=[
             StringFileInfo([StringTable('040904B0', [
                 StringStruct('CompanyName', 'M84T1'),
-                StringStruct('FileDescription', 'Twitch Game Changer'),
+                StringStruct('FileDescription', 'GameCue'),
                 StringStruct('FileVersion', APP_VERSION),
                 StringStruct('InternalName', 'TwitchGameChanger'),
                 StringStruct('LegalCopyright', 'MIT License'),
                 StringStruct('OriginalFilename', 'TwitchGameChanger.exe'),
-                StringStruct('ProductName', 'Twitch Game Changer'),
+                StringStruct('ProductName', 'GameCue'),
                 StringStruct('ProductVersion', APP_VERSION)])]),
             VarFileInfo([VarStruct('Translation', [1033, 1200])]),
         ])
@@ -37,7 +40,7 @@ a = Analysis(
     ['TwitchGameChanger.py'],
     pathex=[],
     binaries=[],
-    datas=[('icon.ico', '.')],
+    datas=[('Gamecue.ico', '.')],
     hiddenimports=['icons'],
     hookspath=[],
     hooksconfig={},
@@ -69,7 +72,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['icon.ico'],
+    icon=['Gamecue.ico'],
     version=version_info,
 )
 

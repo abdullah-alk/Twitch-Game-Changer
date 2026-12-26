@@ -1,4 +1,4 @@
-; --- Twitch Game Changer installer (Inno Setup 6, free: https://jrsoftware.org/isinfo.php) ---
+; --- GameCue (was Twitch Game Changer) installer (Inno Setup 6, free: https://jrsoftware.org/isinfo.php) ---
 ;
 ; Build the app first:   pyinstaller TwitchGameChanger.spec
 ; Then compile this file in Inno Setup (or:  iscc installer.iss). The version is read from APP_VERSION.
@@ -6,9 +6,10 @@
 ; - Installs for the current user by default: no admin / UAC prompt, and silent
 ;   auto-updates just work. People can still pick "all users" on the first page.
 ; - Upgrading from 1.x keeps working: Setup reuses the previous install mode/folder.
-; - Only ever closes Twitch Game Changer itself - never other programs.
+; - Only ever closes GameCue itself - never other programs.
 
-#define MyAppName "Twitch Game Changer"
+#define MyAppName "GameCue"
+#define OldAppName "Twitch Game Changer"
 ; The version comes from APP_VERSION in TwitchGameChanger.py, so a local build can never carry a
 ; stale number. The release workflow passes /DMyAppVersion=... itself, which skips this.
 #ifndef MyAppVersion
@@ -32,11 +33,11 @@
   #endif
 #endif
 #define MyAppPublisher "M84T1"
-#define MyAppURL "https://github.com/abdullah-alk/Twitch-Game-Changer"
+#define MyAppURL "https://github.com/abdullah-alk/gamecue"
 #define MyAppExeName "TwitchGameChanger.exe"
 
 [Setup]
-; Same AppId as 1.x so upgrades replace the old version instead of installing twice
+; Same AppId as Twitch Game Changer, so GameCue replaces it instead of installing twice
 AppId={{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -47,6 +48,8 @@ AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\TwitchGameChanger
 DefaultGroupName={#MyAppName}
+; an upgrade would otherwise keep using the old name's Start menu folder
+UsePreviousGroup=no
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
 ; per-user install by default; "all users" still offered in a dialog
@@ -54,9 +57,9 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
 UsePreviousPrivileges=yes
 OutputDir=Output
-; keep "Installer" in the name - the app's auto-updater looks for it
-OutputBaseFilename=TwitchGameChangerInstaller
-SetupIconFile=icon.ico
+; the app's auto-updater looks for exactly this name (INSTALLER_ASSET)
+OutputBaseFilename=GameCueInstaller
+SetupIconFile=Gamecue.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 ; Not ultra64: that build is flagged by Microsoft Defender's machine-learning check (Bearfoos.A!ml)
@@ -88,14 +91,20 @@ Name: "startupicon"; Description: "Start automatically with &Windows (recommende
 ; 1.x was a single exe; 2.x is a folder build - remove leftovers from older versions
 Type: files; Name: "{app}\TwitchGameChangerInstaller_Update.exe"
 Type: filesandordirs; Name: "{app}\_internal"
+Type: files; Name: "{app}\icon.ico"
+; shortcuts under the old name (new ones are made below)
+Type: files; Name: "{autostartup}\{#OldAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#OldAppName}.lnk"
+Type: files; Name: "{autoprograms}\{#OldAppName}\{#OldAppName}.lnk"
+Type: dirifempty; Name: "{autoprograms}\{#OldAppName}"
 
 [Files]
 Source: "dist\TwitchGameChanger\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Gamecue.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Gamecue.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Gamecue.ico"; Tasks: desktopicon
 Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--startup"; Tasks: startupicon
 
 [Run]
@@ -117,7 +126,7 @@ begin
   Exec(ExpandConstant('{cmd}'), '/C taskkill /IM {#MyAppExeName} /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-// Ask before deleting the user's games, settings and Twitch sign-in.
+// Ask before deleting the user's games, settings and sign-ins.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
@@ -127,7 +136,7 @@ begin
     DataDir := ExpandConstant('{userappdata}\TwitchGameChanger');
     // silent uninstalls always keep the data
     if DirExists(DataDir) and (not UninstallSilent) then
-      if MsgBox('Also delete your game library, settings and Twitch sign-in?' + #13#10 + #13#10 +
+      if MsgBox('Also delete your game library, settings and sign-ins?' + #13#10 + #13#10 +
                 'Choose No to keep them for a future reinstall.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(DataDir, True, True, True);
   end;

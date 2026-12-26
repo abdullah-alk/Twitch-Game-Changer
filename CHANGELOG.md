@@ -1,8 +1,22 @@
 # Changelog
 
-All notable changes to Twitch Game Changer are listed here.
+All notable changes to GameCue are listed here. It started as Twitch Game Changer, whose versions (up to 2.0.2) are listed below 1.0.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+
+## 1.0
+
+The first version of GameCue, the successor to Twitch Game Changer 2.0.2.
+
+### Added
+- **Kick,** next to Twitch or on its own. Everything works on both: category switching, title and tags per game, your title coming back, *Only while I'm live*, viewers and uptime, chat, and stream activity.
+  - Click **Connect with Kick** in **Settings**, approve it on kick.com, and it's connected.
+  - Chat shows Kick, 7TV and global BetterTTV emotes, and sub, level and event badges. With both accounts connected, each line shows where it came from.
+  - Kick doesn't tell apps who followed you, only how many followers you have, so new followers show as "Someone followed". It doesn't mark first-time chatters either.
+
+### Changed
+- **A new icon,** also shown next to the name in the app.
+- **The app is now called GameCue.** Your games, settings and Twitch sign-in are kept. Version numbers start again at 1.0, so the old app won't offer it as an update: run the new installer once.
 
 ## 2.0.2
 
@@ -20,7 +34,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Stream activity (optional):** new followers, subs, gifted subs, raids and cheers, listed on the **Live** tab next to the chat.
   - New followers need one extra permission, *Read your followers* (`moderator:read:followers`). If you signed in before 2.0.2, the feed shows an **Allow** button: approve once on twitch.tv. Everything else works without it.
   - Raids also send a notification.
-- **Viewer count (optional)** on the **Live** tab, checked once a minute.
+- **Viewer count and stream uptime (optional)** on the **Live** tab, checked every 10 seconds.
+- **First-time chatters** show up in the activity feed (marked *New*), so you can greet them.
+- **Chat and activity are faster:** chat messages no longer wait in line behind emote downloads, and new followers are checked every 5 seconds instead of every 30.
 - **Each stream tool is only loaded while it's on:** with chat, activity and viewers all off, nothing connects and no memory is used for them. With chat on in a busy channel the app uses about 40–65 MB.
 - **Your stream title comes back after a game.** When a game's profile changes your title, the title you had before is saved first. When the game closes, it's put back.
   - Example: your title is "Good morning", Overwatch's profile sets "Road to Top 500", and closing Overwatch brings back "Good morning".
@@ -164,8 +180,8 @@ A complete rebuild with a new look, much better game detection, an easier and sa
 - Twitch device sign-in with automatic token refresh.
 - Library search, platform filter, excluded-games manager, tray icon, start with Windows, and auto-updater.
 
-[Unreleased]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/v2.0.2...HEAD
-[2.0.2]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.1...v2.0.2
-[2.0.1]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/2.0.0...2.0.1
-[2.0.0]: https://github.com/abdullah-alk/Twitch-Game-Changer/compare/1.0.6...2.0.0
-[1.0.6]: https://github.com/abdullah-alk/Twitch-Game-Changer/releases/tag/1.0.6
+[1.0]: https://github.com/abdullah-alk/gamecue/compare/2.0.2...v1.0
+[2.0.2]: https://github.com/abdullah-alk/gamecue/compare/2.0.1...v2.0.2
+[2.0.1]: https://github.com/abdullah-alk/gamecue/compare/2.0.0...2.0.1
+[2.0.0]: https://github.com/abdullah-alk/gamecue/compare/1.0.6...2.0.0
+[1.0.6]: https://github.com/abdullah-alk/gamecue/releases/tag/1.0.6
